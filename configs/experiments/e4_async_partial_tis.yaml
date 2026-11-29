@@ -1,0 +1,42 @@
+# E4: 2+2 Async Partial Rollout + TIS (Truncated Importance Sampling)
+experiment:
+  id: "E4_async_partial_tis"
+  description: "Disaggregated 2+2 GPU async partial rollout (2 GPUs rollout, 2 GPUs FSDP2 train) stabilized with TIS"
+
+model:
+  actor_path: "Qwen/Qwen3-4B"
+  dtype: "bfloat16"
+
+data:
+  train_datasets: ["hotpotqa", "musique"]
+  eval_datasets: ["hotpotqa_dev", "musique_dev", "2wikimultihopqa", "bamboogle"]
+  train_batch_size: 64
+  group_size: 8
+  max_prompt_length: 2048
+  max_response_length: 4096
+  max_turns: 6
+
+algorithm:
+  name: "async_partial_tis"
+  obs_mask_enabled: true
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  loss_agg_mode: "token-mean"
+  dynamic_sampling: true
+  use_gspo: true
+  use_tis: true
+  tis:
+    truncation_cap: 2.0           # C in min(exp(logp_train - logp_rollout), C)
+    min_ratio: 0.0
+    level: "token"                # "token" or "sequence_geo"
+    max_staleness: 2              # Drop segments/samples with policy_step_train - policy_step_rollout > 2
+    partial_rollout_enabled: true # Pause long-tail trajectories at weight sync & resume with new policy version
+    log_diagnostics: true
+
+placement:
+  mode: "disaggregated_2plus2_async"
+  rollout_gpus: [0, 1]            # 2x DP=1 vLLM/SGLang replicas of Qwen3-4B
+  train_gpus: [2, 3]              # 2x FSDP2 actor trainer
+  weight_sync_backend: "nccl"     # Direct GPU-to-GPU broadcast (avoid 64GB host RAM staging)
+  fsdp_param_offload: false
+  fsdp_optimizer_offload: false

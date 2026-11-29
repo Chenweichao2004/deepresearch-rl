@@ -1,0 +1,2 @@
+{"id": "bamboogle_1", "dataset": "bamboogle", "question": "In what county is the launch complex used for the NordSat-1 mission located?", "answers": ["Nordland", "Nordland county"], "hops": ["NordSat-1 launch spaceport", "Andoya Spaceport county"]}
+{"id": "bamboogle_2", "dataset": "bamboogle", "question": "In what year was the founder of Meridian Precision Optics's company established?", "answers": ["2008"], "hops": ["Meridian Precision Optics founded year"]}

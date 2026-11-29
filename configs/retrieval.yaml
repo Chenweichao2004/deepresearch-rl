@@ -1,0 +1,14 @@
+# Local lightweight BM25 retrieval service config (RAM < 8GB)
+retrieval:
+  backend: "sqlite_fts5"
+  index_path: "data/indexes/wiki_bm25.db"
+  host: "127.0.0.1"
+  port: 8080
+  sqlite_cache_mb: 1024       # PRAGMA cache_size = -1048576 (1GB hard cap)
+  sqlite_mmap_mb: 0           # Disable mmap to prevent RSS inflation on 64GB host
+  default_top_k: 5
+  max_top_k: 10
+  snippet_chars: 320
+  browse_chunk_chars: 1800
+  browse_max_pages: 10
+  request_timeout_s: 10.0

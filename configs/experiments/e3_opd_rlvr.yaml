@@ -1,0 +1,51 @@
+# E3: OPD-RLVR (On-Policy Distillation from Qwen3-14B Teacher + RLVR Outcome Advantage)
+experiment:
+  id: "E3_opd_rlvr"
+  description: "On-Policy Distillation (Qwen3-14B logprob teacher) combined with RLVR outcome reward, strictly masked on observation tokens"
+
+model:
+  actor_path: "Qwen/Qwen3-4B"
+  teacher_path: "Qwen/Qwen3-14B"
+  dtype: "bfloat16"
+
+data:
+  train_datasets: ["hotpotqa", "musique"]
+  eval_datasets: ["hotpotqa_dev", "musique_dev", "2wikimultihopqa", "bamboogle"]
+  train_batch_size: 64
+  group_size: 8
+  max_prompt_length: 2048
+  max_response_length: 4096
+  max_turns: 6
+
+algorithm:
+  name: "opd_rlvr"
+  obs_mask_enabled: true
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  loss_agg_mode: "token-mean"
+  kl_coef: 0.0
+  dynamic_sampling: true
+  use_gspo: false
+  use_opd: true
+  opd:
+    mode: "advantage_shaping"     # "advantage_shaping" or "hybrid_loss"
+    rlvr_weight: 1.0
+    opd_weight_init: 0.25         # Dense reverse-KL teacher weight
+    opd_weight_final: 0.05        # Anneal so RLVR dominates late training
+    anneal_schedule: "cosine"
+    total_steps: 400
+    delta_clip: 5.0               # Clip (logp_teacher - logp_student) per token
+    kl_estimator: "k1"            # k1 (reverse KL diff) or k3 (unbiased non-neg)
+    mask_observation_tokens: true # CRITICAL: zero teacher distillation on <tool_response>
+  use_tis: false
+
+placement:
+  mode: "teacher_service_2gpu_plus_actor_2gpu"
+  # 4xA800-40GB layout:
+  # GPU 0-1: Actor Qwen3-4B (colocated rollout + FSDP2 train, sleep/wake)
+  # GPU 2-3: Frozen Teacher Qwen3-14B (TP=2 logprob-only prefill service, ~14GB/GPU)
+  actor_gpus: [0, 1]
+  teacher_gpus: [2, 3]
+  teacher_tp: 2
+  fsdp_param_offload: false
+  fsdp_optimizer_offload: false

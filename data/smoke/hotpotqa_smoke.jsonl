@@ -1,0 +1,2 @@
+{"id": "hotpot_1", "dataset": "hotpotqa", "question": "In which city was the chief architect of the Helios project at Aurora Photonics Labs born?", "answers": ["Utrecht", "Utrecht, Netherlands"], "hops": ["Aurora Photonics Labs Helios chief architect", "Elena Vance birthplace"]}
+{"id": "hotpot_2", "dataset": "hotpotqa", "question": "What is the tallest church tower in the birthplace of Dr. Elena Vance?", "answers": ["Dom Tower of Utrecht", "Dom Tower"], "hops": ["Elena Vance born city", "Utrecht tallest church tower"]}

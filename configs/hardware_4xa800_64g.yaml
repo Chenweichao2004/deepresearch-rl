@@ -1,0 +1,38 @@
+# Target Cloud Hardware Profile: 4x A800-SXM4-40GB + 64GB Host RAM
+# CRITICAL: Total VRAM (160GB) > Host RAM (64GB). Never enable FSDP CPU offload or oversized Ray object stores.
+
+hardware:
+  gpu_model: "NVIDIA A800-SXM4-40GB"
+  num_gpus: 4
+  vram_per_gpu_gb: 40
+  total_vram_gb: 160
+  host_ram_gb: 64
+
+host_ram_budget_gb:
+  os_and_python_base: 8.0
+  ray_object_store_cap: 8.0      # Pass --object-store-memory=8589934592
+  bm25_retrieval_server_max: 6.0 # Hard ceiling < 8GB (SQLite FTS5 cache_size=1GB, mmap=0)
+  trainer_and_rollout_procs: 24.0
+  safety_headroom: 18.0
+
+models:
+  actor:
+    name_or_path: "Qwen/Qwen3-4B"
+    dtype: "bfloat16"
+    approx_weights_gb: 8.0
+  teacher_opd:
+    name_or_path: "Qwen/Qwen3-14B"
+    dtype: "bfloat16"
+    approx_weights_gb: 28.0
+    serving_mode: "logprob_only_prefill" # Single forward pass on student rollouts, no generation
+
+memory_safety_flags:
+  fsdp_param_offload: false
+  fsdp_optimizer_offload: false
+  gradient_checkpointing: true
+  low_cpu_mem_usage: true
+  max_prompt_tokens: 2048
+  max_response_tokens: 4096
+  max_turns: 6
+  browse_max_chars: 1800
+  search_top_k: 5

@@ -1,0 +1,49 @@
+# E2: DAPO + GSPO (Clip-Higher + Dynamic Sampling + Overlong Shaping + Sequence-level Ratio)
+experiment:
+  id: "E2_dapo_gspo"
+  description: "DAPO (Clip-Higher, Dynamic Sampling, Token-level loss) + GSPO sequence-level importance ratio over obs-masked action tokens"
+
+model:
+  actor_path: "Qwen/Qwen3-4B"
+  dtype: "bfloat16"
+
+data:
+  train_datasets: ["hotpotqa", "musique"]
+  eval_datasets: ["hotpotqa_dev", "musique_dev", "2wikimultihopqa", "bamboogle"]
+  train_batch_size: 64
+  group_size: 8
+  max_prompt_length: 2048
+  max_response_length: 4096
+  max_turns: 6
+
+algorithm:
+  name: "dapo_gspo"
+  obs_mask_enabled: true
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28        # DAPO Clip-Higher to preserve exploration
+  loss_agg_mode: "token-mean"  # DAPO token-level policy gradient loss
+  kl_coef: 0.0                 # DAPO removes reference KL penalty
+  dynamic_sampling: true       # Drop zero-variance (all-0 / all-1) prompt groups
+  dynamic_sampling_min_std: 1.0e-4
+  overlong_buffer_tokens: 512
+  overlong_penalty_factor: 1.0
+  use_gspo: true               # Sequence-level geometric mean ratio on obs_mask==1 tokens
+  gspo_clip_low: 0.0003        # GSPO tighter sequence clip (3e-4 ~ 4e-4 typical)
+  gspo_clip_high: 0.0004
+  use_opd: false
+  use_tis: false
+
+placement:
+  mode: "colocated_4gpu"
+  rollout_gpus: 4
+  train_gpus: 4
+  rollout_tp: 1
+  actor_fsdp_size: 4
+  fsdp_param_offload: false
+  fsdp_optimizer_offload: false
+
+reward:
+  metric: "f1_em_hybrid"
+  format_bonus: 0.1
+  em_weight: 0.5
+  f1_weight: 0.5

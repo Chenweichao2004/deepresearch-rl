@@ -1,0 +1,44 @@
+# E1: GRPO Baseline (Multi-turn Search + Browse with Observation Masking)
+experiment:
+  id: "E1_grpo_baseline"
+  description: "Colocated 4xA800 synchronous GRPO baseline on Qwen3-4B with strict Observation Masking"
+
+model:
+  actor_path: "Qwen/Qwen3-4B"
+  dtype: "bfloat16"
+
+data:
+  train_datasets: ["hotpotqa", "musique"]
+  eval_datasets: ["hotpotqa_dev", "musique_dev", "2wikimultihopqa", "bamboogle"]
+  train_batch_size: 64
+  group_size: 8
+  max_prompt_length: 2048
+  max_response_length: 4096
+  max_turns: 6
+
+algorithm:
+  name: "grpo"
+  obs_mask_enabled: true
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.2
+  loss_agg_mode: "seq-mean-token-mean"
+  kl_coef: 0.001
+  dynamic_sampling: false
+  use_gspo: false
+  use_opd: false
+  use_tis: false
+
+placement:
+  mode: "colocated_4gpu"
+  rollout_gpus: 4
+  train_gpus: 4
+  rollout_tp: 1
+  actor_fsdp_size: 4
+  fsdp_param_offload: false
+  fsdp_optimizer_offload: false
+
+reward:
+  metric: "f1_em_hybrid"
+  format_bonus: 0.1
+  em_weight: 0.5
+  f1_weight: 0.5

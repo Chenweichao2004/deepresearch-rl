@@ -1,0 +1,27 @@
+# D1: Short Diagnostic — TIS Train-Inference Mismatch Fix
+experiment:
+  id: "D1_tis_mismatch"
+  description: "Short 50-step controlled diagnostic comparing rollout(vLLM/SGLang) vs train(FSDP) logprob mismatch with TIS off vs on"
+  max_steps: 50
+
+variants:
+  - name: "tis_off"
+    use_tis: false
+    truncation_cap: null
+  - name: "tis_c2"
+    use_tis: true
+    truncation_cap: 2.0
+  - name: "tis_c5"
+    use_tis: true
+    truncation_cap: 5.0
+
+diagnostics_to_log:
+  - "tis/kl_rollout_to_train"
+  - "tis/mean_abs_logp_diff"
+  - "tis/ratio_p99"
+  - "tis/ratio_max"
+  - "tis/clip_fraction"
+  - "tis/ess_ratio"
+  - "train/grad_norm"
+  - "train/entropy"
+  - "eval/hotpot_em"

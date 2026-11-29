@@ -1,0 +1,22 @@
+# D2: Short Diagnostic — Async Rollout Staleness Trade-off (Throughput vs Stability/Reward)
+experiment:
+  id: "D2_staleness_tradeoff"
+  description: "Short 60-step sweep over max_staleness s in {0, 1, 2, 4} under 2+2 async partial rollout with TIS"
+  max_steps: 60
+
+sweep:
+  max_staleness: [0, 1, 2, 4]
+  tis_truncation_cap: 2.0
+  partial_rollout_enabled: true
+
+diagnostics_to_log:
+  - "system/tokens_per_sec"
+  - "system/step_wall_time_s"
+  - "system/gpu_idle_ratio"
+  - "staleness/mean"
+  - "staleness/p95"
+  - "staleness/dropped_fraction"
+  - "tis/ess_ratio"
+  - "tis/clip_fraction"
+  - "eval/hotpot_em"
+  - "eval/musique_f1"

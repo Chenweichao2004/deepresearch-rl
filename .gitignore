@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Data, indexes, checkpoints, logs
+data/raw/
+data/processed/
+data/indexes/*.db
+data/indexes/*.db-shm
+data/indexes/*.db-wal
+data/indexes/*.sqlite
+outputs/
+checkpoints/
+logs/
+wandb/
+ray_tmp/
+*.parquet
+*.pt
+*.safetensors
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+.env
