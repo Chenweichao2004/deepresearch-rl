@@ -64,45 +64,86 @@ def _run_smoke_mode(data_dir: Path) -> tuple[list[NormalizedQA], list[Normalized
     return hotpot + musique, twowiki + bamboogle, []
 
 
+def _load_with_fallbacks(candidates: list[tuple[str, str | None, str]]) -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    errors: list[str] = []
+    for repo_id, config_name, split_spec in candidates:
+        try:
+            print(f"  -> trying {repo_id} (config={config_name}, split={split_spec})...", flush=True)
+            if config_name is not None:
+                ds = load_dataset(repo_id, config_name, split=split_spec)
+            else:
+                ds = load_dataset(repo_id, split=split_spec)
+            rows = list(ds)
+            print(f"     loaded {len(rows)} rows from {repo_id}", flush=True)
+            return rows
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{repo_id}({config_name}, {split_spec}): {exc}")
+    raise RuntimeError("All HuggingFace dataset candidates failed:\n  " + "\n  ".join(errors))
+
+
 def _run_hf_mode(
     hotpot_train_cap: int,
     musique_train_cap: int,
     eval_cap_per_ds: int,
 ) -> tuple[list[NormalizedQA], list[NormalizedQA], list[dict[str, Any]]]:
-    from datasets import load_dataset
-
     raw_for_corpus: list[dict[str, Any]] = []
     train_all: list[NormalizedQA] = []
     val_all: list[NormalizedQA] = []
 
-    # 1. HotpotQA (distractor config has full context paragraphs)
-    hp_train_ds = load_dataset("hotpot_qa", "distractor", split=f"train[:{hotpot_train_cap}]")
-    hp_val_ds = load_dataset("hotpot_qa", "distractor", split=f"validation[:{eval_cap_per_ds}]")
-    hp_train_rows = list(hp_train_ds)
-    hp_val_rows = list(hp_val_ds)
+    # 1. HotpotQA (canonical namespace 'hotpotqa/hotpot_qa' required by huggingface_hub >= 1.x)
+    print("[1/4] Loading HotpotQA (ID train + val)...", flush=True)
+    hp_train_rows = _load_with_fallbacks(
+        [("hotpotqa/hotpot_qa", "distractor", f"train[:{hotpot_train_cap}]")]
+    )
+    hp_val_rows = _load_with_fallbacks(
+        [("hotpotqa/hotpot_qa", "distractor", f"validation[:{eval_cap_per_ds}]")]
+    )
     train_all.extend(_normalize_list(hp_train_rows, normalize_hotpotqa_record, "train"))
     val_all.extend(_normalize_list(hp_val_rows, normalize_hotpotqa_record, "val_id"))
     raw_for_corpus.extend(hp_train_rows)
     raw_for_corpus.extend(hp_val_rows)
 
     # 2. MuSiQue (answerable-only filtering happens automatically in normalize_musique_record)
-    mq_train_ds = load_dataset("bdsaglam/musique", split=f"train[:{musique_train_cap}]")
-    mq_val_ds = load_dataset("bdsaglam/musique", split=f"validation[:{eval_cap_per_ds}]")
-    mq_train_rows = list(mq_train_ds)
-    mq_val_rows = list(mq_val_ds)
+    print("[2/4] Loading MuSiQue (ID train + val)...", flush=True)
+    mq_train_rows = _load_with_fallbacks(
+        [
+            ("bdsaglam/musique", None, f"train[:{musique_train_cap}]"),
+            ("dgslibisey/MuSiQue", None, f"train[:{musique_train_cap}]"),
+        ]
+    )
+    mq_val_rows = _load_with_fallbacks(
+        [
+            ("bdsaglam/musique", None, f"validation[:{eval_cap_per_ds}]"),
+            ("dgslibisey/MuSiQue", None, f"validation[:{eval_cap_per_ds}]"),
+        ]
+    )
     train_all.extend(_normalize_list(mq_train_rows, normalize_musique_record, "train"))
     val_all.extend(_normalize_list(mq_val_rows, normalize_musique_record, "val_id"))
     raw_for_corpus.extend(mq_train_rows)
     raw_for_corpus.extend(mq_val_rows)
 
-    # 3. OOD: 2WikiMultiHopQA & Bamboogle
-    tw_val_ds = load_dataset("framolfese/2WikiMultihopQA", split=f"validation[:{eval_cap_per_ds}]")
-    tw_rows = list(tw_val_ds)
+    # 3. OOD: 2WikiMultiHopQA
+    print("[3/4] Loading 2WikiMultiHopQA (OOD val)...", flush=True)
+    tw_rows = _load_with_fallbacks(
+        [
+            ("framolfese/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]"),
+            ("xanhho/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]"),
+        ]
+    )
     val_all.extend(_normalize_list(tw_rows, normalize_twowiki_record, "val_ood"))
     raw_for_corpus.extend(tw_rows)
 
-    bm_ds = load_dataset("chiayewken/bamboogle", split="test")
-    val_all.extend(_normalize_list(list(bm_ds)[:eval_cap_per_ds], normalize_bamboogle_record, "val_ood"))
+    # 4. OOD: Bamboogle
+    print("[4/4] Loading Bamboogle (OOD test)...", flush=True)
+    bm_rows = _load_with_fallbacks(
+        [
+            ("chiayewken/bamboogle", None, "test"),
+            ("RUC-NLPIR/FlashRAG_datasets", "bamboogle", "test"),
+        ]
+    )
+    val_all.extend(_normalize_list(bm_rows[:eval_cap_per_ds], normalize_bamboogle_record, "val_ood"))
 
     return train_all, val_all, raw_for_corpus
 
