@@ -124,10 +124,10 @@ def normalize_twowiki_record(raw: dict[str, Any], split: str = "val_ood", idx: i
 
 
 def normalize_bamboogle_record(raw: dict[str, Any], split: str = "val_ood", idx: int = 0) -> NormalizedQA | None:
-    """Normalize a raw Bamboogle record (handles capitalized 'Question'/'Answer' columns)."""
+    """Normalize a raw Bamboogle record (supports Question/Answer and FlashRAG golden_answers)."""
     question = str(raw.get("question") or raw.get("Question") or "").strip()
     ans = raw.get("answer") if "answer" in raw else raw.get("Answer", "")
-    aliases = raw.get("answers") or []
+    aliases = raw.get("answers") or raw.get("golden_answers") or []
     answers = _clean_answers(([ans] if isinstance(ans, str) else list(ans)) + list(aliases))
     if not question or not answers:
         return None

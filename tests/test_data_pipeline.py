@@ -59,6 +59,13 @@ class TestDataPipeline(unittest.TestCase):
         self.assertEqual(bm.dataset, "bamboogle")
         self.assertEqual(bm.answers, ["None"])
 
+        # FlashRAG Bamboogle schema uses 'golden_answers'
+        bm_flashrag = normalize_bamboogle_record(
+            {"id": "test_0", "question": "Who founded X?", "golden_answers": ["Alice", "Alice Smith"]}
+        )
+        self.assertIsNotNone(bm_flashrag)
+        self.assertEqual(bm_flashrag.answers, ["Alice", "Alice Smith"])
+
     def test_deduplication_and_cross_split_leakage_guard(self) -> None:
         eval_q = normalize_twowiki_record({"_id": "e1", "question": "Who founded Meridian?", "answer": "Weber"})
         train_leak = normalize_hotpotqa_record(
