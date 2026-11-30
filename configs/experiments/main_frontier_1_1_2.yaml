@@ -1,0 +1,81 @@
+# 2026 Frontier Single-Mainline Config: 1+1+2 GPU Pipeline on 4xA800-SXM4-40GB (64GB Host RAM)
+# Combines:
+#   - OPDVR (arXiv:2608.24696 ReLU Correctness-Gated On-Policy Distillation from Qwen3-14B FP8)
+#   - DAPO (Clip-Higher + Dynamic Sampling + Token-Mean + Overlong Shaping) + GSPO
+#   - Async Partial Rollout + IcePop (2026 Double-Sided Trust-Region Masking [0.5, 2.0])
+#   - GCA (Grounded Credit Assignment) Hierarchical Evidence Reward + Anti-Duplicate Penalty
+#   - verl Dynamic Sequence Balancing (use_dynamic_bsz + balance_batch)
+
+experiment:
+  id: "Main_Frontier_1_1_2"
+  description: "Single flagship 2026 Frontier DeepResearch-RL run vs official Qwen3-4B Base"
+
+placement_4xa800_40gb:
+  mode: "pipeline_1_rollout_1_teacher_2_train"
+  rollout_gpus: [0]          # Qwen3-4B BF16 (~8GB weights + ~26GB KV cache) Async Partial Rollout
+  teacher_gpus: [1]          # Qwen3-14B FP8 (~15GB weights, single-pass prefill logprobs only)
+  train_gpus: [2, 3]         # Qwen3-4B FSDP2 full-param trainer (~16GB/GPU, zero CPU offload)
+  host_ram_budget_gb: 64
+  ray_object_store_gb: 8     # Hard cap via --object-store-memory=8589934592
+  bm25_rss_ceiling_gb: 6     # SQLite FTS5 cache_size=1GB, mmap_size=0
+  use_dynamic_bsz: true
+  balance_batch: true
+
+models:
+  actor_path: "Qwen/Qwen3-4B"
+  teacher_path: "Qwen/Qwen3-14B"
+  teacher_quantization: "fp8"
+  teacher_url: "http://127.0.0.1:8100/v1"
+
+data:
+  train_files: "data/processed/train_hotpot_musique.parquet"
+  val_files: "data/processed/val_all_4benchmarks.parquet"
+  train_batch_size: 64
+  group_size: 8
+  max_prompt_length: 2048
+  max_response_length: 4096
+  max_turns: 6
+
+algorithm:
+  obs_mask_enabled: true
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  loss_agg_mode: "token-mean"
+  dynamic_sampling: true
+  dynamic_sampling_min_std: 1.0e-4
+  overlong_buffer_tokens: 512
+  overlong_penalty_factor: 1.0
+  use_gspo: true
+  gspo_clip_low: 0.0003
+  gspo_clip_high: 0.0004
+  opdvr:
+    enabled: true
+    mode: "opdvr_gated"       # 2026 ReLU correctness gating
+    rlvr_weight: 1.0
+    opd_weight_init: 0.25
+    opd_weight_final: 0.05
+    anneal_schedule: "cosine"
+    total_steps: 400
+    delta_clip: 5.0
+  rollout_correction:
+    mode: "icepop"            # 2026 double-sided masking in verl rollout_corr_helper.py
+    rollout_is_threshold: "0.5_2.0"
+    lower_bound: 0.5
+    truncation_cap: 2.0
+    max_staleness: 2
+    partial_rollout_enabled: true
+
+reward:
+  mode: "gca"                 # Grounded Credit Assignment hierarchical reward
+  em_weight: 0.5
+  f1_weight: 0.5
+  format_bonus: 0.1
+  evidence_bonus: 0.15
+  duplicate_penalty: 0.05
+  under_search_penalty: 0.05
+
+short_diagnostics:
+  - name: "D1_30step_tim"
+    description: "30-step comparison: Raw IS vs TIS(C=2.0) vs IcePop([0.5, 2.0])"
+  - name: "D2_5step_sys"
+    description: "5-step measurement: sync vs 1+1+2 async throughput + sequence balancing imbalance"

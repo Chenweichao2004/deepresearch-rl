@@ -13,6 +13,7 @@ from deepresearch_rl.algorithms.opd_rlvr import (
     compute_reverse_kl_signal,
     get_opd_weight,
 )
+from deepresearch_rl.verl_ext.teacher_client import MockTeacherClient
 
 
 class TestOPDRLVR(unittest.TestCase):
@@ -80,6 +81,31 @@ class TestOPDRLVR(unittest.TestCase):
         out = compute_opd_rlvr_loss(new_lp, old_lp, teacher_lp, rlvr_adv, obs_mask, step=0, config=cfg)
         self.assertGreater(out.kl_loss, 0.0)
         self.assertAlmostEqual(out.loss, out.pg_loss + out.kl_loss, places=7)
+
+    def test_opdvr_relu_correctness_gating_and_mock_teacher(self) -> None:
+        # Row 0: correct trajectory (+1.0), deltas = [+1.5, -1.2, +0.8(obs)] -> gated = [+1.5, 0.0, 0.0]
+        # Row 1: wrong trajectory (-1.0),   deltas = [+1.5, -1.2, -0.8(obs)] -> gated = [0.0, -1.2, 0.0]
+        rlvr_adv = np.array([1.0, -1.0])
+        old_lp = np.array([[-2.0, -0.5, -1.0], [-2.0, -0.5, -1.0]])
+        teacher_lp = np.array([[-0.5, -1.7, 999.0], [-0.5, -1.7, -999.0]])
+        obs_mask = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+
+        cfg = OPDConfig(mode="opdvr_gated", rlvr_weight=1.0, opd_weight_init=0.5, anneal_schedule="constant")
+        out = compute_opd_rlvr_advantages(
+            rlvr_adv, old_lp, teacher_lp, obs_mask, step=0, config=cfg, trajectory_correct=np.array([True, False])
+        )
+        np.testing.assert_allclose(out.opd_signal[0], [1.5, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(out.opd_signal[1], [0.0, -1.2, 0.0], atol=1e-6)
+        np.testing.assert_allclose(out.combined_advantages[0], [1.75, 1.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(out.combined_advantages[1], [-1.0, -1.6, 0.0], atol=1e-6)
+        self.assertAlmostEqual(out.opdvr_gated_zero_frac, 0.5, places=6)
+
+        # Verify MockTeacherClient strictly masks obs_mask == 0 positions
+        teacher = MockTeacherClient()
+        t_lps = teacher.score_batch([[10, 20, 30], [11, 21, 31]], obs_mask)
+        self.assertEqual(t_lps.shape, (2, 3))
+        self.assertTrue(np.all(t_lps[obs_mask == 0] == 0.0))
+        self.assertTrue(np.all(t_lps[obs_mask == 1] < 0.0))
 
 
 if __name__ == "__main__":

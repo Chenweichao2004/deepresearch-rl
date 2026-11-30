@@ -105,6 +105,27 @@ class TestTISAndPartialRollout(unittest.TestCase):
         np.testing.assert_array_equal(report.sample_max_staleness, [2, 0, 4])
         self.assertAlmostEqual(report.dropped_fraction, 1.0 / 3.0, places=6)
 
+    def test_icepop_double_sided_trust_region_masking(self) -> None:
+        # Active cols 1..4 have raw ratios: [0.2 (too low -> 0), 0.8 (keep), 1.5 (keep), 4.0 (too high -> 0)]
+        # Col 0 is masked observation with huge garbage
+        roll_lp = np.array([[-1e4, -1.0, -1.0, -1.0, -1.0]])
+        train_lp = np.array(
+            [[1e4, -1.0 + np.log(0.2), -1.0 + np.log(0.8), -1.0 + np.log(1.5), -1.0 + np.log(4.0)]]
+        )
+        obs_mask = np.array([[0.0, 1.0, 1.0, 1.0, 1.0]])
+
+        out = compute_tis_weights(
+            train_lp,
+            roll_lp,
+            obs_mask,
+            TISConfig(mode="icepop", lower_bound=0.5, truncation_cap=2.0),
+        )
+        np.testing.assert_allclose(out.weights[0], [0.0, 0.0, 0.8, 1.5, 0.0], atol=1e-6)
+        self.assertAlmostEqual(out.masked_low_fraction, 0.25, places=6)
+        self.assertAlmostEqual(out.masked_high_fraction, 0.25, places=6)
+        self.assertAlmostEqual(out.clip_fraction, 0.5, places=6)
+        self.assertGreater(out.ess_ratio, 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()

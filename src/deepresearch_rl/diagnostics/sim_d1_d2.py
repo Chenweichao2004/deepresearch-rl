@@ -1,11 +1,4 @@
-"""Zero-cost numerical dry-run simulators for Diagnostics D1 and D2.
-
-Why build a dry-run simulator BEFORE renting 4xA800 GPUs?
-1. Verifies the exact telemetry schema & edge-case behavior of our TIS and Staleness
-   code under realistic heavy-tailed vLLM-vs-FSDP logprob divergence.
-2. Builds concrete engineering intuition for how truncation cap C (D1) and max_staleness
-   s (D2) trade off gradient variance / ESS against rollout throughput.
-"""
+"""Zero-cost numerical dry-run simulators for Diagnostics D1 (Raw IS vs TIS vs IcePop) & D2."""
 
 from __future__ import annotations
 
@@ -20,12 +13,16 @@ from deepresearch_rl.algorithms.tis import TISConfig, compute_tis_weights, filte
 @dataclass(frozen=True)
 class D1VariantResult:
     variant: str
+    mode: str
+    bounds_label: str
     truncation_cap: float | None
     kl_rollout_to_train: float
     mean_abs_logp_diff: float
     ratio_p99: float
     ratio_max: float
     clip_fraction: float
+    masked_low_fraction: float
+    masked_high_fraction: float
     ess_ratio: float
     weighted_adv_std: float
     max_effective_weight: float
@@ -43,7 +40,7 @@ class D2StalenessPoint:
     kept_ess_ratio: float
     kept_clip_fraction: float
     estimated_throughput_speedup: float
-    effective_throughput_index: float  # speedup * (1 - dropped_fraction) * kept_ess_ratio
+    effective_throughput_index: float
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -56,53 +53,75 @@ def simulate_d1_tis_mismatch(
     mismatch_sigma: float = 0.18,
     outlier_prob: float = 0.015,
     outlier_shift: float = 3.2,
-    caps: Sequence[float | None] = (None, 2.0, 5.0),
+    neg_outlier_prob: float = 0.015,
+    neg_outlier_shift: float = -2.5,
+    caps: Sequence[float | None] | None = None,
     seed: int = 42,
 ) -> list[D1VariantResult]:
-    """Simulate D1: heavy-tailed train(FSDP) vs rollout(vLLM) logprob mismatch.
+    """Simulate D1: two-sided heavy-tailed train(FSDP) vs rollout(vLLM) mismatch.
 
-    Notice how rare ~1.5% outlier tokens (typical in bf16 RoPE/FlashAttn/MoE or
-    greedy boundary flips) explode raw importance ratio (max > 25x) and collapse ESS
-    when TIS is disabled (`cap=None`), whereas `cap=2.0` bounds variance cleanly.
+    Compares Raw IS vs one-sided TIS vs 2026 IcePop double-sided trust-region masking.
     """
     rng = np.random.default_rng(seed)
 
     obs_mask = (rng.random((batch_size, seq_len)) >= obs_fraction).astype(np.float64)
-    # Ensure every sequence has at least 1 active action token
     obs_mask[:, -1] = 1.0
 
     rollout_lp = rng.uniform(-3.0, -0.1, size=(batch_size, seq_len))
     noise = rng.normal(loc=0.0, scale=mismatch_sigma, size=(batch_size, seq_len))
-    outliers = (rng.random((batch_size, seq_len)) < outlier_prob).astype(np.float64) * outlier_shift
-    train_old_lp = rollout_lp + noise + outliers
+    pos_out = (rng.random((batch_size, seq_len)) < outlier_prob).astype(np.float64) * outlier_shift
+    neg_out = (rng.random((batch_size, seq_len)) < neg_outlier_prob).astype(np.float64) * neg_outlier_shift
+    train_old_lp = rollout_lp + noise + pos_out + neg_out
 
-    # Also inject extreme garbage into obs_mask == 0 positions to confirm zero leakage
+    # Inject extreme garbage into obs_mask == 0 positions to confirm zero leakage
     train_old_lp = np.where(obs_mask > 0.0, train_old_lp, 1e4)
     rollout_lp = np.where(obs_mask > 0.0, rollout_lp, -1e4)
 
     advantages = rng.normal(0.0, 1.0, size=(batch_size, 1))
     active = obs_mask > 0.0
 
+    if caps is not None:
+        specs: list[tuple[str, str, float | None, float]] = [
+            ("tis_off_raw_is" if c is None else f"tis_c{c:g}", "tis", c, 0.0) for c in caps
+        ]
+    else:
+        specs = [
+            ("tis_off_raw_is", "tis", None, 0.0),
+            ("tis_c2", "tis", 2.0, 0.0),
+            ("tis_c5", "tis", 5.0, 0.0),
+            ("icepop_0.5_2.0", "icepop", 2.0, 0.5),
+            ("icepop_0.5_5.0", "icepop", 5.0, 0.5),
+        ]
+
     results: list[D1VariantResult] = []
-    for cap in caps:
+    for name, mode, cap, low in specs:
         effective_cap = 1e6 if cap is None else float(cap)
-        name = "tis_off_raw_is" if cap is None else f"tis_c{cap:g}"
+        cfg = TISConfig(
+            mode=mode,  # type: ignore[arg-type]
+            truncation_cap=effective_cap,
+            lower_bound=low,
+        )
         tis = compute_tis_weights(
             train_old_logprobs=train_old_lp,
             rollout_logprobs=rollout_lp,
             obs_mask=obs_mask,
-            config=TISConfig(truncation_cap=effective_cap),
+            config=cfg,
         )
         eff_adv = (tis.weights * advantages)[active]
+        bounds_lbl = "None" if cap is None else (f"[{low:g}, {cap:g}]" if mode == "icepop" else f"<= {cap:g}")
         results.append(
             D1VariantResult(
                 variant=name,
+                mode=mode,
+                bounds_label=bounds_lbl,
                 truncation_cap=cap,
                 kl_rollout_to_train=tis.kl_rollout_to_train,
                 mean_abs_logp_diff=tis.mean_abs_logp_diff,
                 ratio_p99=tis.ratio_p99,
                 ratio_max=tis.ratio_max,
                 clip_fraction=tis.clip_fraction if cap is not None else 0.0,
+                masked_low_fraction=tis.masked_low_fraction if mode == "icepop" else 0.0,
+                masked_high_fraction=tis.masked_high_fraction if cap is not None else 0.0,
                 ess_ratio=tis.ess_ratio,
                 weighted_adv_std=float(np.std(eff_adv)),
                 max_effective_weight=float(np.max(tis.weights[active])),
@@ -116,17 +135,16 @@ def simulate_d2_staleness_tradeoff(
     batch_size: int = 128,
     seq_len: int = 128,
     tis_cap: float = 2.0,
+    correction_mode: str = "icepop",
     drift_per_step: float = 0.28,
     seed: int = 7,
 ) -> list[D2StalenessPoint]:
-    """Simulate D2: 2+2 async partial rollout throughput vs staleness/ESS Pareto frontier."""
+    """Simulate D2: async partial rollout throughput vs staleness/ESS Pareto frontier."""
     rng = np.random.default_rng(seed)
     current_step = 50
     obs_mask = (rng.random((batch_size, seq_len)) >= 0.4).astype(np.float64)
     obs_mask[:, -1] = 1.0
 
-    # Simulate partial rollout trajectories whose segments span step-k .. step
-    # Base staleness distribution mirrors multi-turn long-tail latency in 2+2 async
     raw_lags = rng.choice([0, 1, 2, 3, 4], size=batch_size, p=[0.30, 0.35, 0.20, 0.10, 0.05])
     versions = np.full((batch_size, seq_len), -1, dtype=np.int64)
     roll_lp = rng.uniform(-2.5, -0.2, size=(batch_size, seq_len))
@@ -134,20 +152,17 @@ def simulate_d2_staleness_tradeoff(
 
     for i in range(batch_size):
         lag = int(raw_lags[i])
-        # First half generated at older version (current_step - lag), second half resumed newer
         mid = seq_len // 2
         v_first = current_step - lag
         v_second = current_step - max(0, lag - 1)
         versions[i, :mid] = np.where(obs_mask[i, :mid] > 0.0, v_first, -1)
         versions[i, mid:] = np.where(obs_mask[i, mid:] > 0.0, v_second, -1)
 
-        # Policy logprob drift grows with staleness lag
         sig_first = 0.08 + drift_per_step * lag
         sig_second = 0.08 + drift_per_step * max(0, lag - 1)
         train_lp[i, :mid] += rng.normal(0.0, sig_first, size=mid)
         train_lp[i, mid:] += rng.normal(0.0, sig_second, size=seq_len - mid)
 
-    # Modeled relative wall-clock speedup vs synchronous (s=0) under 2+2 async partial rollout
     speedup_model = {0: 1.00, 1: 1.48, 2: 1.78, 3: 1.88, 4: 1.93}
 
     points: list[D2StalenessPoint] = []
@@ -159,7 +174,11 @@ def simulate_d2_staleness_tradeoff(
                 train_old_logprobs=train_lp[kept],
                 rollout_logprobs=roll_lp[kept],
                 obs_mask=obs_mask[kept],
-                config=TISConfig(truncation_cap=tis_cap),
+                config=TISConfig(
+                    mode=correction_mode,  # type: ignore[arg-type]
+                    truncation_cap=tis_cap,
+                    lower_bound=0.5,
+                ),
             )
             ess = tis.ess_ratio
             clip_f = tis.clip_fraction
@@ -189,27 +208,26 @@ def format_d1_d2_markdown(
     d2: Sequence[D2StalenessPoint],
 ) -> str:
     lines = [
-        "# Day 2 Diagnostic Dry-Run Report (D1 & D2)",
+        "# Diagnostic Dry-Run Report (D1: Raw IS vs TIS vs IcePop & D2: Staleness)",
         "",
-        "## D1: TIS Train-Inference Mismatch Stabilization",
+        "## D1: Train-Inference Mismatch Stabilization (TIS vs 2026 IcePop Double-Sided Masking)",
         "",
-        "| Variant | Cap C | KL(roll->train) | Ratio P99 | Ratio Max | Clip Frac | ESS Ratio | Weighted Adv Std |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Variant | Bounds | Ratio P99 | Ratio Max | Mask/Clip Frac | Low Mask | High Mask | ESS Ratio | Weighted Adv Std |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in d1:
-        cap_s = "None" if r.truncation_cap is None else f"{r.truncation_cap:.1f}"
         lines.append(
-            f"| {r.variant} | {cap_s} | {r.kl_rollout_to_train:.4f} | "
-            f"{r.ratio_p99:.2f} | {r.ratio_max:.2f} | {r.clip_fraction:.3f} | "
+            f"| {r.variant} | {r.bounds_label} | {r.ratio_p99:.2f} | {r.ratio_max:.2f} | "
+            f"{r.clip_fraction:.3f} | {r.masked_low_fraction:.3f} | {r.masked_high_fraction:.3f} | "
             f"{r.ess_ratio:.3f} | {r.weighted_adv_std:.3f} |"
         )
 
     lines.extend(
         [
             "",
-            "## D2: 2+2 Async Partial Rollout Staleness Trade-off (TIS C=2.0)",
+            "## D2: Async Partial Rollout Staleness Trade-off (IcePop [0.5, 2.0])",
             "",
-            "| Max Staleness `s` | Drop Frac | Kept ESS | Kept Clip Frac | Raw Speedup | Effective Throughput Index |",
+            "| Max Staleness `s` | Drop Frac | Kept ESS | Kept Mask Frac | Raw Speedup | Effective Throughput Index |",
             "| :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )

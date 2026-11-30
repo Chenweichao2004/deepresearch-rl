@@ -28,6 +28,15 @@ class TestDiagnosticsD1D2(unittest.TestCase):
         self.assertGreater(c2.ess_ratio, raw.ess_ratio)
         self.assertLess(c2.weighted_adv_std, raw.weighted_adv_std)
 
+        # Default 5-way comparison includes 2026 IcePop double-sided masking
+        full = simulate_d1_tis_mismatch(batch_size=32, seq_len=128, seed=42)
+        full_by_name = {r.variant: r for r in full}
+        self.assertIn("icepop_0.5_2.0", full_by_name)
+        ice = full_by_name["icepop_0.5_2.0"]
+        self.assertGreater(ice.masked_low_fraction, 0.0)
+        self.assertGreater(ice.masked_high_fraction, 0.0)
+        self.assertGreater(ice.ess_ratio, 0.9)
+
     def test_d2_staleness_sweep_tracks_drop_rate_and_pareto_curve(self) -> None:
         points = simulate_d2_staleness_tradeoff(staleness_caps=(0, 1, 2, 4), batch_size=128, seq_len=64, seed=7)
         self.assertEqual([p.max_staleness for p in points], [0, 1, 2, 4])
@@ -43,8 +52,8 @@ class TestDiagnosticsD1D2(unittest.TestCase):
         self.assertGreater(points[2].effective_throughput_index, points[0].effective_throughput_index)
 
         md = format_d1_d2_markdown(simulate_d1_tis_mismatch(batch_size=16, seq_len=32), points)
-        self.assertIn("D1: TIS Train-Inference Mismatch", md)
-        self.assertIn("D2: 2+2 Async Partial Rollout", md)
+        self.assertIn("D1: Train-Inference Mismatch", md)
+        self.assertIn("D2: Async Partial Rollout", md)
 
 
 if __name__ == "__main__":

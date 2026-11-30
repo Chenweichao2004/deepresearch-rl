@@ -13,7 +13,12 @@ from deepresearch_rl.eval.harness import EvalHarness
 from deepresearch_rl.protocol import parse_model_turn
 from deepresearch_rl.retrieval.client import LocalRetrievalClient
 from deepresearch_rl.retrieval.index import BM25DocumentStore
-from deepresearch_rl.rewards.qa_reward import compute_qa_reward, exact_match_score, f1_score
+from deepresearch_rl.rewards.qa_reward import (
+    compute_gca_reward,
+    compute_qa_reward,
+    exact_match_score,
+    f1_score,
+)
 from deepresearch_rl.verl_ext.reward_manager import compute_score
 from deepresearch_rl.verl_ext.tool_env import DeepResearchToolEnv
 
@@ -58,6 +63,38 @@ class TestEvalHarnessAndRewards(unittest.TestCase):
 
         verl_score = compute_score("musique", traj, {"answers": ["Lukas Weber"]})
         self.assertAlmostEqual(verl_score, 1.1, places=6)
+
+        # GCA hierarchical reward: grounded answer beats ungrounded guess and penalizes duplicate calls
+        grounded_traj = (
+            '<think>search</think><tool_call>{"name": "search", "arguments": {"query": "Meridian Optics"}}</tool_call>'
+            '<tool_response>Meridian Precision Optics founded by Lukas Weber.</tool_response>'
+            '<think>done</think><answer>Lukas Weber</answer>'
+        )
+        ungrounded_traj = "<think>guessing</think><answer>Lukas Weber</answer>"
+        dup_traj = (
+            '<think>s1</think><search>Meridian Optics</search>'
+            '<tool_response>Meridian Precision Optics founded by Lukas Weber.</tool_response>'
+            '<think>s2 dup</think><search>meridian optics!</search>'
+            '<tool_response>Meridian Precision Optics founded by Lukas Weber.</tool_response>'
+            '<think>done</think><answer>Lukas Weber</answer>'
+        )
+        r_grounded = compute_gca_reward(grounded_traj, ["Lukas Weber"])
+        r_ungrounded = compute_gca_reward(ungrounded_traj, ["Lukas Weber"])
+        r_dup = compute_gca_reward(dup_traj, ["Lukas Weber"])
+
+        self.assertEqual(r_grounded.grounded_em, 1.0)
+        self.assertEqual(r_grounded.evidence_covered, 1.0)
+        self.assertEqual(r_grounded.duplicate_tool_calls, 0)
+        self.assertEqual(r_ungrounded.grounded_em, 0.0)
+        self.assertGreater(r_grounded.total_reward, r_ungrounded.total_reward)
+        self.assertEqual(r_dup.duplicate_tool_calls, 1)
+        self.assertAlmostEqual(r_dup.duplicate_call_rate, 0.5, places=6)
+        self.assertLess(r_dup.total_reward, r_grounded.total_reward)
+
+        verl_gca = compute_score(
+            "musique", grounded_traj, {"answers": ["Lukas Weber"]}, extra_info={"reward_mode": "gca"}
+        )
+        self.assertAlmostEqual(verl_gca, r_grounded.total_reward, places=6)
 
     def test_end_to_end_smoke_eval_across_4_benchmarks(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

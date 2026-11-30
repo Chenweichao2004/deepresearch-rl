@@ -1,13 +1,19 @@
-"""OPD-RLVR: On-Policy Distillation (Qwen3-14B Teacher) + RLVR Outcome Advantage.
+"""OPD-RLVR & OPDVR (arXiv:2608.24696): On-Policy Distillation + Verifiable Rewards.
 
-Combines sparse verifiable outcome advantages (from EM/F1 reward) with dense
-token-level on-policy reverse-KL feedback from a frozen larger teacher model
-evaluated on the student's own multi-turn trajectories.
+Supports three modes:
+1. `opdvr_gated` (2026 Frontier Default — OPDVR, ReLU Correctness Gating):
+   Eliminates direction conflicts between dense teacher distillation and sparse
+   trajectory correctness with zero extra weighting friction:
+     - Correct trajectories (outcome > 0): keep only non-negative distillation bonus
+       max(0, log pi_teacher - log pi_student) so teacher never pulls correct paths down.
+     - Incorrect trajectories (outcome <= 0): keep only non-positive suppression
+       min(0, log pi_teacher - log pi_student) to pinpoint where student drifted.
+2. `advantage_shaping`: Classic additive OPD + RLVR with cosine/linear annealing.
+3. `hybrid_loss`: Pure RLVR policy gradient + explicit reverse-KL distillation loss.
 
 CRITICAL INVARIANT:
 Observation tokens (<tool_response>, prompt, padding; obs_mask == 0) MUST receive
-identically 0.0 teacher distillation signal so we never waste capacity distilling
-teacher likelihoods over environment-returned search snippets.
+identically 0.0 teacher distillation signal.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ from deepresearch_rl.algorithms.grpo_dapo_gspo import PolicyLossOutput, compute_
 
 @dataclass(frozen=True)
 class OPDConfig:
-    mode: Literal["advantage_shaping", "hybrid_loss"] = "advantage_shaping"
+    mode: Literal["opdvr_gated", "advantage_shaping", "hybrid_loss"] = "opdvr_gated"
     rlvr_weight: float = 1.0
     opd_weight_init: float = 0.25
     opd_weight_final: float = 0.05
@@ -41,6 +47,7 @@ class OPDOutput:
     mean_reverse_kl: float
     delta_clip_frac: float
     mean_teacher_minus_student: float
+    opdvr_gated_zero_frac: float = 0.0
 
 
 def get_opd_weight(step: int, config: OPDConfig) -> float:
@@ -70,7 +77,6 @@ def compute_reverse_kl_signal(
 
     Returns:
       - advantage_delta: clip(log pi_teacher - log pi_student, -c, c) * obs_mask
-        (positive when teacher prefers the sampled student token more than student does)
       - k3_kl: non-negative Schulman k3 reverse KL D_KL(pi_student || pi_teacher) * obs_mask
       - stats: diagnostic scalars computed strictly over obs_mask == 1 tokens
     """
@@ -84,7 +90,6 @@ def compute_reverse_kl_signal(
     clipped_delta = np.where(mask > 0.0, np.clip(raw_delta, -delta_clip, delta_clip), 0.0)
 
     # Reverse KL D_KL(student || teacher) = E_{y ~ student}[log pi_s(y) - log pi_t(y)]
-    # k3 estimator with log r = log pi_t - log pi_s: exp(log r) - log r - 1 >= 0
     k3 = np.where(mask > 0.0, np.exp(clipped_delta) - clipped_delta - 1.0, 0.0)
 
     active = int(np.sum(mask > 0.0))
@@ -113,8 +118,9 @@ def compute_opd_rlvr_advantages(
     obs_mask: np.ndarray,
     step: int = 0,
     config: OPDConfig | None = None,
+    trajectory_correct: np.ndarray | None = None,
 ) -> OPDOutput:
-    """Fuse RLVR outcome advantages with dense obs-masked OPD teacher signals."""
+    """Fuse RLVR outcome advantages with dense obs-masked OPD / OPDVR teacher signals."""
     cfg = config or OPDConfig()
     s_lp = np.asarray(student_old_logprobs, dtype=np.float64)
     mask = np.asarray(obs_mask, dtype=np.float64)
@@ -134,12 +140,42 @@ def compute_opd_rlvr_advantages(
         delta_clip=cfg.delta_clip,
     )
     w_opd = get_opd_weight(step, cfg)
+    active_bool = mask > 0.0
+    gated_zero_frac = 0.0
 
-    if cfg.mode == "advantage_shaping":
-        combined = np.where(mask > 0.0, cfg.rlvr_weight * rlvr + w_opd * delta, 0.0)
+    if cfg.mode == "opdvr_gated":
+        if trajectory_correct is not None:
+            corr = np.asarray(trajectory_correct, dtype=bool)
+            if corr.ndim == 1:
+                if corr.shape[0] != s_lp.shape[0]:
+                    raise ValueError("trajectory_correct length must match batch size")
+                corr_2d = np.broadcast_to(corr[:, None], s_lp.shape)
+            elif corr.shape == s_lp.shape:
+                corr_2d = corr
+            else:
+                raise ValueError(f"trajectory_correct shape {corr.shape} incompatible with {s_lp.shape}")
+        else:
+            # Infer trajectory direction directly from group-normalized RLVR advantage sign
+            corr_2d = rlvr > 0.0
+
+        # ReLU Correctness Gating:
+        #   correct trajectory -> non-negative teacher reinforcement: max(0, delta)
+        #   incorrect trajectory -> non-positive teacher suppression: min(0, delta)
+        gated_delta = np.where(corr_2d, np.maximum(0.0, delta), np.minimum(0.0, delta))
+        gated_delta = np.where(active_bool, gated_delta, 0.0)
+        active_cnt = int(np.sum(active_bool))
+        if active_cnt > 0:
+            was_gated = active_bool & (delta != 0.0) & (gated_delta == 0.0)
+            gated_zero_frac = float(np.sum(was_gated) / active_cnt)
+
+        opd_signal = gated_delta
+        combined = np.where(active_bool, cfg.rlvr_weight * rlvr + w_opd * gated_delta, 0.0)
+    elif cfg.mode == "advantage_shaping":
+        opd_signal = delta
+        combined = np.where(active_bool, cfg.rlvr_weight * rlvr + w_opd * delta, 0.0)
     elif cfg.mode == "hybrid_loss":
-        # In hybrid_loss mode, policy gradient uses pure RLVR advantages and OPD is added as explicit KL loss
-        combined = np.where(mask > 0.0, cfg.rlvr_weight * rlvr, 0.0)
+        opd_signal = delta
+        combined = np.where(active_bool, cfg.rlvr_weight * rlvr, 0.0)
     else:
         raise ValueError(f"Unsupported OPD mode: {cfg.mode}")
 
@@ -148,11 +184,12 @@ def compute_opd_rlvr_advantages(
     )
     return OPDOutput(
         combined_advantages=combined,
-        opd_signal=delta,
+        opd_signal=opd_signal,
         current_opd_weight=w_opd,
         mean_reverse_kl=mean_kl,
         delta_clip_frac=stats["delta_clip_frac"],
         mean_teacher_minus_student=stats["mean_teacher_minus_student"],
+        opdvr_gated_zero_frac=gated_zero_frac,
     )
 
 
@@ -167,8 +204,9 @@ def compute_opd_rlvr_loss(
     clip_low: float = 0.2,
     clip_high: float = 0.28,
     tis_weights: np.ndarray | None = None,
+    trajectory_correct: np.ndarray | None = None,
 ) -> PolicyLossOutput:
-    """Compute end-to-end OPD-RLVR loss supporting advantage_shaping and hybrid_loss modes."""
+    """Compute end-to-end OPDVR / OPD-RLVR policy loss."""
     cfg = config or OPDConfig()
     opd_out = compute_opd_rlvr_advantages(
         rlvr_advantages=rlvr_advantages,
@@ -177,6 +215,7 @@ def compute_opd_rlvr_loss(
         obs_mask=obs_mask,
         step=step,
         config=cfg,
+        trajectory_correct=trajectory_correct,
     )
 
     pg_out = compute_grpo_dapo_loss(
@@ -192,7 +231,7 @@ def compute_opd_rlvr_loss(
 
     opd_kl_loss = 0.0
     if cfg.mode == "hybrid_loss" and pg_out.active_tokens > 0:
-        _delta, k3, stats = compute_reverse_kl_signal(
+        _delta, _k3, stats = compute_reverse_kl_signal(
             student_logprobs=new_logprobs,
             teacher_logprobs=teacher_logprobs,
             obs_mask=obs_mask,
@@ -208,6 +247,7 @@ def compute_opd_rlvr_loss(
             "opd_mean_reverse_kl": opd_out.mean_reverse_kl,
             "opd_delta_clip_frac": opd_out.delta_clip_frac,
             "opd_teacher_minus_student": opd_out.mean_teacher_minus_student,
+            "opdvr_gated_zero_frac": opd_out.opdvr_gated_zero_frac,
         }
     )
 

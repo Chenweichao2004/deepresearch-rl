@@ -6,13 +6,10 @@ DeepResearch Agentic RL 后训练工程框架：基于 `verl` + `Qwen3-4B`（主
 
 1. **严格 64GB 主机内存防 OOM 设计**：全链路针对 `160GB VRAM > 64GB Host RAM` 倒挂场景约束 Ray Plasma、SQLite FTS5 BM25 缓存与 FSDP offload 策略（详见 [docs/architecture.md](docs/architecture.md)）。
 2. **本地轻量 BM25 双工具检索服务（RAM < 8GB）**：基于 SQLite FTS5 + 分页正文存储，提供 `search`（摘要检索）与 `browse`（按页/按查询窗口精读）双工具，本地零依赖即可启动并支持云端 FastAPI/Uvicorn 高并发部署。
-3. **4 主实验 + 2 短诊断的精简实验矩阵**（详见 [docs/experiment_matrix.md](docs/experiment_matrix.md)）：
-   - **E1**: GRPO Baseline（多轮 Observation Masking）
-   - **E2**: DAPO + GSPO（Clip-Higher + Dynamic Sampling + Overlong Shaping + Sequence-level Ratio）
-   - **E3**: OPD-RLVR（`Qwen3-14B` Teacher 在线 Logprob 蒸馏 + RLVR，严格屏蔽 Observation token）
-   - **E4**: 2+2 Async Partial Rollout + TIS（2 卡异步 Rollout + 2 卡 FSDP2 训练 + 截断重要性采样纠偏）
-   - **D1**: TIS 训推一致性修复短诊断（vLLM/SGLang vs FSDP logprob 偏差对比）
-   - **D2**: 异步 Staleness 权衡短诊断（吞吐 vs ESS/稳定性）
+3. **2026 最前沿单主线架构（`1+1+2` on 4×A800-40GB）**（详见 [docs/experiment_matrix.md](docs/experiment_matrix.md)）：
+   - **主训练（对标官方 `Qwen3-4B Base`）**：`GPU 0` Async Partial Rollout + `GPU 1` FP8 `Qwen3-14B` Frozen Teacher + `GPU 2–3` FSDP2 Trainer（开启 `use_dynamic_bsz` + `balance_batch`）；
+   - **前沿算法栈**：`Obs Mask` + `DAPO` + `GSPO` + **`OPDVR`（arXiv:2608.24696 ReLU 正确性门控在线蒸馏）** + **`IcePop`（双边信任域屏蔽 `[0.5, 2.0]`）** + **`GCA`（证据充分度分层奖励 & 防重复工具调用惩罚）**；
+   - **极低成本工程短测（< 30 分钟 GPU）**：D1（`Raw IS vs TIS vs IcePop` 30 步训推一致性对比）+ D2（同步 vs 异步吞吐与 `sequence balancing` 负载均衡实测）。
 4. **低侵入 `verl` 改造指南**：提供清晰的插件化接入点与最小 Diff 清单（详见 [docs/verl_patch_guide.md](docs/verl_patch_guide.md)）。
 
 ## 快速开始（本地零成本验证）

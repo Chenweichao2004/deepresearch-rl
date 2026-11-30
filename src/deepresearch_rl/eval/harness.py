@@ -1,4 +1,10 @@
-"""Evaluation harness for ID (HotpotQA, MuSiQue) & OOD (2Wiki, Bamboogle) benchmarks."""
+"""Evaluation harness for ID (HotpotQA, MuSiQue) & OOD (2Wiki, Bamboogle) benchmarks.
+
+Reports accuracy (EM / F1 / Cover-EM) alongside GCA behavioral diagnostics:
+- Evidence Coverage (fraction of trajectories whose retrieved observations contain the answer)
+- Grounded EM (fraction of trajectories that are BOTH correct AND evidence-grounded)
+- Duplicate Tool Call Rate (fraction of redundant repeated search/browse invocations)
+"""
 
 from __future__ import annotations
 
@@ -10,7 +16,7 @@ from typing import Any, Sequence
 
 from deepresearch_rl.eval.agent import DeepResearchAgent
 from deepresearch_rl.eval.datasets import QASample
-from deepresearch_rl.rewards.qa_reward import compute_qa_reward
+from deepresearch_rl.rewards.qa_reward import compute_gca_reward
 
 
 @dataclass(frozen=True)
@@ -21,6 +27,9 @@ class DatasetEvalReport:
     em: float
     f1: float
     cover_em: float
+    evidence_coverage: float
+    grounded_em: float
+    duplicate_call_rate: float
     avg_reward: float
     format_compliance: float
     avg_turns: float
@@ -51,6 +60,10 @@ class EvalHarness:
         em_sum = 0.0
         f1_sum = 0.0
         cov_sum = 0.0
+        evid_sum = 0.0
+        grounded_sum = 0.0
+        total_tool_calls = 0
+        total_dup_calls = 0
         rew_sum = 0.0
         fmt_sum = 0.0
         turns_sum = 0
@@ -65,11 +78,15 @@ class EvalHarness:
                 ground_truths=sample.answers,
                 metadata=sample.metadata,
             )
-            reward = compute_qa_reward(traj.full_transcript, sample.answers)
+            reward = compute_gca_reward(traj.full_transcript, sample.answers)
 
             em_sum += reward.em
             f1_sum += reward.f1
             cov_sum += reward.cover_em
+            evid_sum += reward.evidence_covered
+            grounded_sum += reward.grounded_em
+            total_tool_calls += reward.total_tool_calls
+            total_dup_calls += reward.duplicate_tool_calls
             rew_sum += reward.total_reward
             fmt_sum += 1.0 if reward.format_valid else 0.0
             turns_sum += len(traj.turns)
@@ -88,6 +105,7 @@ class EvalHarness:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         n = max(1, len(samples))
+        dup_rate = float(total_dup_calls / total_tool_calls) if total_tool_calls > 0 else 0.0
         elapsed = time.perf_counter() - t0
         return DatasetEvalReport(
             dataset=dataset_name,
@@ -96,6 +114,9 @@ class EvalHarness:
             em=em_sum / n,
             f1=f1_sum / n,
             cover_em=cov_sum / n,
+            evidence_coverage=evid_sum / n,
+            grounded_em=grounded_sum / n,
+            duplicate_call_rate=dup_rate,
             avg_reward=rew_sum / n,
             format_compliance=fmt_sum / n,
             avg_turns=turns_sum / n,
@@ -141,22 +162,28 @@ def format_reports_markdown(reports: Sequence[DatasetEvalReport]) -> str:
     lines = [
         "# DeepResearch Eval Summary",
         "",
-        "| Dataset | Split | N | EM | F1 | Cover-EM | Format | Avg Turns | Search | Browse |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Dataset | Split | N | EM | F1 | Evid Cov | Grounded EM | Dup Call% | Format | Turns | Search | Browse |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in reports:
         lines.append(
             f"| {r.dataset} | {r.split_type} | {r.num_samples} | "
-            f"{r.em:.3f} | {r.f1:.3f} | {r.cover_em:.3f} | "
+            f"{r.em:.3f} | {r.f1:.3f} | {r.evidence_coverage:.3f} | "
+            f"{r.grounded_em:.3f} | {r.duplicate_call_rate * 100:.1f}% | "
             f"{r.format_compliance:.3f} | {r.avg_turns:.2f} | "
             f"{r.avg_search_calls:.2f} | {r.avg_browse_calls:.2f} |"
         )
     if reports:
-        macro_em = sum(r.em for r in reports) / len(reports)
-        macro_f1 = sum(r.f1 for r in reports) / len(reports)
+        k = len(reports)
+        macro_em = sum(r.em for r in reports) / k
+        macro_f1 = sum(r.f1 for r in reports) / k
+        macro_evid = sum(r.evidence_coverage for r in reports) / k
+        macro_gem = sum(r.grounded_em for r in reports) / k
+        macro_dup = sum(r.duplicate_call_rate for r in reports) / k
         lines.append(
             f"| **Macro Avg** | ALL | {sum(r.num_samples for r in reports)} | "
-            f"**{macro_em:.3f}** | **{macro_f1:.3f}** | - | - | - | - | - |"
+            f"**{macro_em:.3f}** | **{macro_f1:.3f}** | **{macro_evid:.3f}** | "
+            f"**{macro_gem:.3f}** | **{macro_dup * 100:.1f}%** | - | - | - | - |"
         )
     lines.append("")
     return "\n".join(lines)

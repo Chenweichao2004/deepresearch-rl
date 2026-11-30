@@ -7,7 +7,12 @@ import threading
 import unittest
 from pathlib import Path
 
-from deepresearch_rl.retrieval.client import HTTPRetrievalClient, LocalRetrievalClient
+from deepresearch_rl.retrieval.client import (
+    BaseRetrievalClient,
+    HTTPRetrievalClient,
+    LocalRetrievalClient,
+    ResilientRetrievalClient,
+)
 from deepresearch_rl.retrieval.index import BM25DocumentStore
 from deepresearch_rl.retrieval.server import RetrievalServiceRouter, create_http_server
 
@@ -123,6 +128,49 @@ class TestRetrievalService(unittest.TestCase):
         local = LocalRetrievalClient(self.store)
         res = local.search("verl GRPO DAPO GSPO", top_k=1)
         self.assertEqual(res["hits"][0]["doc_id"], "wiki_verl_framework")
+
+    def test_resilient_client_cache_retry_and_error_classification(self) -> None:
+        class FlakyClient(BaseRetrievalClient):
+            def __init__(self, inner: BaseRetrievalClient) -> None:
+                self.inner = inner
+                self.calls = 0
+
+            def search(self, query: str, top_k: int = 5, snippet_chars: int = 320) -> dict:
+                self.calls += 1
+                if self.calls == 1:
+                    raise TimeoutError("transient timeout")
+                return self.inner.search(query, top_k=top_k, snippet_chars=snippet_chars)
+
+            def browse(self, doc_id: str, page: int = 1, chunk_chars: int = 1800, query: str | None = None) -> dict:
+                return self.inner.browse(doc_id, page=page, chunk_chars=chunk_chars, query=query)
+
+        cache_db = Path(self._tmp.name) / "tool_cache.db"
+        flaky = FlakyClient(LocalRetrievalClient(self.store))
+        client = ResilientRetrievalClient(
+            inner=flaky, max_cache_size=64, disk_cache_path=cache_db, max_retries=3, backoff_s=0.0
+        )
+
+        # First call hits transient TimeoutError, retries once, succeeds and populates cache
+        r1 = client.search("Utrecht Dom Tower", top_k=2)
+        self.assertEqual(r1["hits"][0]["doc_id"], "wiki_utrecht")
+        # Second identical call hits in-memory LRU cache without touching flaky backend
+        r2 = client.search("Utrecht Dom Tower", top_k=2)
+        self.assertEqual(r2["hits"][0]["doc_id"], "wiki_utrecht")
+        self.assertEqual(flaky.calls, 2)  # 1 fail + 1 success; 2nd search was cached
+
+        stats = client.stats()
+        self.assertEqual(stats["cache_hits"], 1)
+        self.assertEqual(stats["total_retries"], 1)
+        self.assertEqual(stats["errors_by_category"]["timeout"], 1)
+        client.close()
+
+        # Re-open a fresh ResilientRetrievalClient pointing at same persistent disk cache
+        flaky2 = FlakyClient(LocalRetrievalClient(self.store))
+        client2 = ResilientRetrievalClient(inner=flaky2, disk_cache_path=cache_db, backoff_s=0.0)
+        r3 = client2.search("Utrecht Dom Tower", top_k=2)
+        self.assertEqual(r3["hits"][0]["doc_id"], "wiki_utrecht")
+        self.assertEqual(flaky2.calls, 0)  # Served directly from persistent disk cache!
+        client2.close()
 
 
 if __name__ == "__main__":

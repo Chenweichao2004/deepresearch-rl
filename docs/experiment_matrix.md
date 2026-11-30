@@ -1,33 +1,48 @@
-# 实验矩阵与诊断设计（4 主实验 + 2 短诊断）
+# 实验战略：2026 最前沿单主线（`1+1+2`）+ 低成本工程短诊断
 
-## 1. 数据集与评测协议
+面向个人算力（**4×A800-SXM4-40GB / 64GB 主机内存**）与最高投入产出比，本项目聚焦 **1 条全栈 2026 最前沿主线训练**（直接对标官方 `Qwen3-4B Base`），并辅以 **2 项总耗时 < 30 分钟的极低成本工程短测**（无需跑 4 组完整长消融）。
 
-- **训练域（In-Domain）**：`HotpotQA` + `MuSiQue`（多跳复合问答，强制模型学会拆解子问题、`search` 粗检 + `browse` 精读）
-- **评测域**：
-  - **ID 评测**：`HotpotQA Dev`、`MuSiQue Dev`
-  - **OOD 评测**：`2WikiMultiHopQA`、`Bamboogle`（验证多步研究泛化能力，而非记忆训练分布）
-- **统一评测指标**：`Exact Match (EM)`、`Token F1`、`Cover-EM (Substring)`、`Format Compliance`、`Avg Search/Browse Turns`、`Effective Context Length`。
+> 注：`configs/experiments/e1~e4*.yaml` 仍作为模块化参考配置保留，随时可按需拆开复现单项消融。
 
-## 2. 四组主实验（Main Experiments）
+---
 
-| 实验 ID | 名称 | 核心机制 | GPU 布局 (4×A800-40G) | 预期科学结论 / 验收目标 |
-| :--- | :--- | :--- | :--- | :--- |
-| **E1** | GRPO Baseline | 多轮 `search+browse` + 严格 `Obs Mask` + 标准 GRPO | 4 卡 Colocated | 建立可复现基线：相比未训 Qwen3-4B，ID & OOD EM/F1 显著提升；验证无 Obs Mask 泄露 |
-| **E2** | DAPO + GSPO | Clip-Higher (`0.2/0.28`) + Dynamic Sampling + Overlong 软惩罚 + **GSPO 序列级比率** | 4 卡 Colocated | 熵坍缩明显减缓、长轨迹训练波动下降；ID/OOD 平均分优于 E1 |
-| **E3** | OPD-RLVR | `Qwen3-14B` Frozen Teacher 在线 Logprob 蒸馏 + RLVR 混合优势 + 余弦退火（严禁蒸馏观测 token） | 2 卡 Actor + 2 卡 Teacher (`TP=2`) | 早期收敛速度显著快于 E1/E2；在 MuSiQue/Bamboogle 复杂多跳题上获得更高上限 |
-| **E4** | 2+2 Async Partial Rollout + TIS | 2 卡异步 Rollout + 2 卡 FSDP2 训练 + 长尾断点续采（Partial Rollout）+ TIS (`C=2.0`, `max_staleness=2`) | 2 卡 Rollout + 2 卡 Train | 消除多轮长尾气泡，端到端吞吐（tokens/s）较同步提升明显，且最终精度与同步基线持平 |
+## 1. 主实验：2026 Frontier Single-Mainline（`Main_Frontier_1_1_2`）
 
-## 3. 两组短诊断（Short Diagnostics）
+* **配置文件**：[main_frontier_1_1_2.yaml](../configs/experiments/main_frontier_1_1_2.yaml)
+* **启动脚本**：
+  1. GPU 1 老师服务：[start_teacher_14b_fp8.sh](../scripts/cloud/start_teacher_14b_fp8.sh)
+  2. GPU 0/2/3 主训练：[launch_main_frontier_1_1_2.sh](../scripts/cloud/launch_main_frontier_1_1_2.sh)
 
-| 诊断 ID | 名称 | 步数 / 变量 | 核心观测指标 | 预期结论 |
-| :--- | :--- | :--- | :--- | :--- |
-| **D1** | TIS 训推一致性修复 | 50 steps；对比 `TIS off` vs `TIS C=2.0` vs `TIS C=5.0` | `tis/kl_rollout_to_train`、`tis/ratio_p99`、`tis/clip_fraction`、`tis/ess_ratio`、`train/grad_norm`、`train/entropy` | 量化 vLLM/SGLang 与 FSDP 数值偏差；验证 TIS 显著压低梯度尖峰并阻止策略崩溃 |
-| **D2** | Staleness 权衡曲线 | 60 steps；扫描 `max_staleness` $\in \{0, 1, 2, 4\}$（2+2 异步 + Partial Rollout + TIS） | `system/tokens_per_sec`、`system/gpu_idle_ratio`、`staleness/dropped_fraction`、`tis/ess_ratio`、`eval/hotpot_em` | 绘制 **Throughput vs Reward/ESS** 帕累托前沿，确定 E4 最优 staleness 甜点（预期 `s=1~2`） |
+### 1.1 `1+1+2` GPU 流水线编排
 
-## 4. 固定控制变量（保证公平对比）
+| GPU 分配 | 角色 | 显存估算 (40GB/卡) | 关键工程策略 |
+| :--- | :--- | :---: | :--- |
+| **GPU 0** | `Qwen3-4B` Async Partial Rollout | ~8GB 权重 + ~26GB KV Cache | 持续多轮 `search + browse` 采样，长尾断点续采 |
+| **GPU 1** | `Qwen3-14B` FP8 Frozen Teacher | ~15GB 权重（单次 Prefill） | 只做前向算 `teacher_logprobs`，零自回归 KV 膨胀 |
+| **GPU 2–3** | `Qwen3-4B` FSDP2 全参 Trainer | ~16GB/卡（开 GC，无 CPU offload） | 开启 `use_dynamic_bsz=True` + `balance_batch=True` |
 
-- 同一基座权重：`Qwen/Qwen3-4B`
-- 同一多轮协议与最大轮次：`max_turns=6`, `max_prompt_tokens=2048`, `max_response_tokens=4096`
-- 同一 BM25 索引快照与检索参数：`search top_k=5`, `browse chunk_chars=1800`
-- 同一 Eval Harness 评测脚本与解码参数（评测期 `temperature=0.0` greedy）
-- 同一随机种子集合与训练数据混洗顺序
+### 1.2 集成的 2026 最前沿算法与行为优化
+
+1. **OPDVR（arXiv:2608.24696，2026.08）**：ReLU 正确性门控在线蒸馏——答对轨迹仅保留非负蒸馏增益 $\max(0, \Delta_t)$，答错轨迹仅保留非正抑制 $\min(0, \Delta_t)$，消除传统 OPD 与 RLVR 的方向冲突，且严格 `obs_mask` 屏蔽检索观测 token。
+2. **IcePop 双边信任域屏蔽（2026 `verl` 原生 `rollout_is_threshold="0.5_2.0"`）**：相比单边 TIS，将双向离群比率（$\rho_t < 0.5$ 或 $\rho_t > 2.0$）直接置零屏蔽，稳住异步 Partial Rollout 与 vLLM/FSDP 训推偏差。
+3. **DAPO + GSPO**：Clip-Higher (`0.2/0.28`) + Dynamic Sampling（丢弃零方差组）+ Overlong 软惩罚 + GSPO 序列级几何平均重要性比率（仅聚合 `obs_mask == 1`）。
+4. **GCA（Grounded Credit Assignment）证据分层奖励 + 防重复惩罚**：同时优化答案 EM/F1、证据充分度（`<tool_response>` 是否命中答案，抑制 `under-search`）与工具效率（惩罚重复 `search/browse`，抑制 `reward hacking`）。
+
+---
+
+## 2. 评测基准与核心汇报指标（Base vs Main_Frontier_1_1_2）
+
+* **ID 基准**：`HotpotQA Dev`（500 题）、`MuSiQue Dev`（500 题）
+* **OOD 基准**：`2WikiMultiHopQA`（500 题）、`Bamboogle`（全量 125 题）
+* **统一指标面板**（由 [harness.py](../src/deepresearch_rl/eval/harness.py) 自动输出）：
+  * **效果**：`EM`、`F1`、`Cover-EM`
+  * **证据与防作弊行为**：`Evidence Coverage`（证据覆盖率）、**`Grounded EM`（答对且有检索证据支撑的占比）**、**`Dup Call%`（重复工具调用率）**、`Avg Search / Browse Turns`、`Format Compliance`
+
+---
+
+## 3. 两项极低成本工程短测（合计 < 30 分钟 GPU）
+
+| 短测 ID | 步数 / 耗时 | 对比变量 | 核心产出数字（直接写入简历/技术报告） |
+| :--- | :---: | :--- | :--- |
+| **D1-Short** | 30 步（~20 分钟） | `Raw IS` vs `TIS (C=2.0)` vs **`IcePop ([0.5, 2.0])`** | `KL(roll->train)`、`ESS Ratio`、`Low/High Mask Frac`、`Grad Norm` 对比 |
+| **D2-Sys** | 5 步（~3 分钟） | ① 同步 vs `1+1+2` 异步；② `balance_batch` 关 vs 开 | 端到端 `tokens/s` 加速比、多卡 token 负载不均率下降幅、64GB Host RAM 峰值 & BM25 RSS |

@@ -1,5 +1,10 @@
 """Differentiable PyTorch ops bridging DeepResearch RL algorithms into verl/core_algos.py.
 
+Includes:
+- GSPO sequence-level policy loss (obs-masked)
+- OPDVR (arXiv:2608.24696) ReLU correctness-gated distillation advantages
+- TIS & IcePop double-sided trust-region rollout correction weights
+
 `torch` is imported lazily inside each function so this module remains importable
 in lightweight local Mac environments where only NumPy is installed.
 """
@@ -20,14 +25,7 @@ def compute_gspo_policy_loss_torch(
     clip_high: float = 4e-4,
     tis_seq_weights: Any | None = None,
 ) -> tuple[Any, dict[str, float]]:
-    """Differentiable GSPO sequence-level policy loss strictly over response_mask (obs_mask).
-
-    Args:
-        old_log_prob: [B, T]
-        log_prob: [B, T] (requires_grad=True)
-        advantages: [B] or [B, T] (reduced over active tokens if 2D)
-        response_mask: [B, T] binary float tensor (1.0 only on assistant action tokens)
-    """
+    """Differentiable GSPO sequence-level policy loss strictly over response_mask (obs_mask)."""
     import torch
 
     mask = response_mask.to(dtype=log_prob.dtype)
@@ -76,8 +74,9 @@ def compute_opd_rlvr_advantages_torch(
     response_mask: Any,
     step: int,
     config: OPDConfig | None = None,
+    trajectory_correct: Any | None = None,
 ) -> tuple[Any, dict[str, float]]:
-    """Compute obs-masked OPD-RLVR combined token advantages in PyTorch."""
+    """Compute obs-masked OPDVR (ReLU correctness-gated) or OPD-RLVR advantages in PyTorch."""
     import torch
 
     cfg = config or OPDConfig()
@@ -95,7 +94,29 @@ def compute_opd_rlvr_advantages_torch(
     else:
         rlvr = rlvr_advantages
 
-    combined = torch.where(active, cfg.rlvr_weight * rlvr + w_opd * clipped_delta, torch.zeros_like(old_log_prob))
+    gated_zero_frac = 0.0
+    if cfg.mode == "opdvr_gated":
+        if trajectory_correct is not None:
+            corr = trajectory_correct.bool()
+            if corr.ndim == 1:
+                corr = corr.unsqueeze(-1).expand_as(old_log_prob)
+        else:
+            corr = rlvr > 0
+        eff_delta = torch.where(
+            corr, torch.clamp(clipped_delta, min=0.0), torch.clamp(clipped_delta, max=0.0)
+        )
+        eff_delta = torch.where(active, eff_delta, torch.zeros_like(old_log_prob))
+        with torch.no_grad():
+            denom = active.float().sum().clamp(min=1.0)
+            gated_zero_frac = float(
+                (((clipped_delta != 0) & (eff_delta == 0) & active).float().sum() / denom).item()
+            )
+    else:
+        eff_delta = clipped_delta
+
+    combined = torch.where(
+        active, cfg.rlvr_weight * rlvr + w_opd * eff_delta, torch.zeros_like(old_log_prob)
+    )
 
     with torch.no_grad():
         denom = active.float().sum().clamp(min=1.0)
@@ -105,6 +126,7 @@ def compute_opd_rlvr_advantages_torch(
             "opd/current_weight": float(w_opd),
             "opd/mean_reverse_kl": float(mean_rev_kl.item()),
             "opd/delta_clip_frac": float(clip_frac.item()),
+            "opd/opdvr_gated_zero_frac": gated_zero_frac,
         }
     return combined, metrics
 
@@ -113,10 +135,12 @@ def compute_tis_weights_torch(
     old_log_prob: Any,
     rollout_log_prob: Any,
     response_mask: Any,
+    mode: str = "icepop",
     truncation_cap: float = 2.0,
+    lower_bound: float = 0.5,
     min_ratio: float = 0.0,
 ) -> tuple[Any, dict[str, float]]:
-    """Compute detached obs-masked TIS weights and D1/D2 mismatch diagnostics in PyTorch."""
+    """Compute detached obs-masked TIS or IcePop double-sided weights in PyTorch."""
     import torch
 
     with torch.no_grad():
@@ -124,23 +148,43 @@ def compute_tis_weights_torch(
         log_diff = torch.where(active, old_log_prob - rollout_log_prob, torch.zeros_like(old_log_prob))
         log_diff_clamped = torch.clamp(log_diff, -20.0, 20.0)
         raw_ratio = torch.where(active, torch.exp(log_diff_clamped), torch.zeros_like(old_log_prob))
-        weights = torch.where(
-            active, torch.clamp(raw_ratio, min=min_ratio, max=truncation_cap), torch.zeros_like(old_log_prob)
-        )
 
-        active_w = weights[active]
-        active_raw = raw_ratio[active]
+        if mode == "icepop":
+            in_band = active & (raw_ratio >= lower_bound) & (raw_ratio <= truncation_cap)
+            weights = torch.where(in_band, raw_ratio, torch.zeros_like(old_log_prob))
+            active_w = weights[in_band]
+            active_raw = raw_ratio[active]
+            if active_raw.numel() == 0:
+                return weights, {"tis/ess_ratio": 1.0, "tis/clip_fraction": 0.0, "tis/kl_rollout_to_train": 0.0}
+            masked_low = float((active_raw < lower_bound).float().mean().item())
+            masked_high = float((active_raw > truncation_cap).float().mean().item())
+            clip_frac = float(((active_raw < lower_bound) | (active_raw > truncation_cap)).float().mean().item())
+        else:
+            weights = torch.where(
+                active, torch.clamp(raw_ratio, min=min_ratio, max=truncation_cap), torch.zeros_like(old_log_prob)
+            )
+            active_w = weights[active]
+            active_raw = raw_ratio[active]
+            if active_raw.numel() == 0:
+                return weights, {"tis/ess_ratio": 1.0, "tis/clip_fraction": 0.0, "tis/kl_rollout_to_train": 0.0}
+            masked_low = float((active_raw < min_ratio).float().mean().item())
+            masked_high = float((active_raw > truncation_cap).float().mean().item())
+            clip_frac = masked_high
+
         if active_w.numel() == 0:
-            return weights, {"tis/ess_ratio": 1.0, "tis/clip_fraction": 0.0, "tis/kl_rollout_to_train": 0.0}
+            ess_ratio = 0.0
+        else:
+            sum_w = active_w.sum()
+            sum_w2 = (active_w * active_w).sum().clamp(min=1e-12)
+            ess_ratio = float(((sum_w * sum_w) / (sum_w2 * active_w.numel())).item())
 
-        sum_w = active_w.sum()
-        sum_w2 = (active_w * active_w).sum().clamp(min=1e-12)
-        ess_ratio = (sum_w * sum_w) / (sum_w2 * active_w.numel())
         metrics = {
             "tis/kl_rollout_to_train": float((-log_diff[active]).mean().item()),
             "tis/mean_abs_logp_diff": float(log_diff[active].abs().mean().item()),
-            "tis/ess_ratio": float(ess_ratio.item()),
-            "tis/clip_fraction": float((active_raw > truncation_cap).float().mean().item()),
+            "tis/ess_ratio": ess_ratio,
+            "tis/clip_fraction": clip_frac,
+            "tis/masked_low_fraction": masked_low,
+            "tis/masked_high_fraction": masked_high,
             "tis/ratio_max": float(active_raw.max().item()),
         }
     return weights, metrics

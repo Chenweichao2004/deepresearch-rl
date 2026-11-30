@@ -1,16 +1,17 @@
-"""TIS (Truncated Importance Sampling) and Async Partial Rollout Staleness management.
+"""TIS & IcePop (2026 Double-Sided Trust-Region Masking) + Async Partial Rollout Staleness.
 
 Addresses two core failure modes in Agentic RL on verl:
-1. Diagnostic D1 (Train-Inference Mismatch):
-   vLLM/SGLang rollout logprobs differ from FSDP actor recomputed logprobs due to
-   kernel/bf16/batching numerical divergence. TIS multiplies policy updates by:
-       w_t = clip(exp(logp_train_old[t] - logp_rollout[t]), min_ratio, C)
-   strictly over obs_mask == 1 action tokens.
-2. Experiment E4 & Diagnostic D2 (2+2 Async Partial Rollout + Staleness):
+1. Train-Inference Mismatch (TIM):
+   vLLM/SGLang rollout logprobs differ from FSDP actor recomputed logprobs.
+   - `mode="tis"` (Truncated Importance Sampling):
+       w_t = clip(rho_t, min_ratio, truncation_cap)
+   - `mode="icepop"` (2026 Frontier, native in verl rollout_corr_helper.py):
+       Double-sided masking on acceptance interval [lower_bound, truncation_cap].
+       Tokens with rho_t < lower_bound OR rho_t > truncation_cap are masked to 0.0
+       so extreme two-sided tails cannot corrupt gradients.
+2. Async Partial Rollout & Staleness:
    Long-tail multi-turn trajectories pause at weight sync and resume under newer
-   policy versions. Each token tracks its originating policy_version and rollout
-   logprob; staleness filtering drops overly stale samples while TIS corrects
-   mild off-policy lag (s = 1..2).
+   policy versions; per-token policy_version tracks staleness accurately.
 """
 
 from __future__ import annotations
@@ -23,8 +24,10 @@ import numpy as np
 
 @dataclass(frozen=True)
 class TISConfig:
+    mode: Literal["tis", "icepop"] = "tis"
     truncation_cap: float = 2.0
-    min_ratio: float = 0.0
+    lower_bound: float = 0.5       # Used in mode="icepop" as alpha in [alpha, beta]
+    min_ratio: float = 0.0         # Used in mode="tis"
     level: Literal["token", "sequence_geo"] = "token"
     max_staleness: int = 2
     log_ratio_clamp: float = 20.0
@@ -38,15 +41,17 @@ class TISOutput:
     k3_mismatch_kl: float          # Non-negative k3 mismatch divergence
     mean_abs_logp_diff: float
     ess_ratio: float               # Kish Effective Sample Size / N in (0, 1]
-    clip_fraction: float           # Fraction of active tokens/seqs hitting truncation_cap
+    clip_fraction: float           # TIS: fraction > cap; IcePop: total masked outside [alpha, beta]
     ratio_mean: float
     ratio_p99: float
     ratio_max: float
+    masked_low_fraction: float = 0.0
+    masked_high_fraction: float = 0.0
 
 
 @dataclass(frozen=True)
 class StalenessReport:
-    keep_mask: np.ndarray          # bool [B]
+    keep_mask: np.ndarray              # bool [B]
     sample_max_staleness: np.ndarray   # int64 [B]
     sample_mean_staleness: np.ndarray  # float64 [B]
     staleness_mean: float
@@ -108,13 +113,41 @@ def _kish_ess_ratio(weights: np.ndarray) -> float:
     return float(ess / weights.size)
 
 
+def _apply_correction(
+    raw_ratios: np.ndarray,
+    valid_mask: np.ndarray,
+    cfg: TISConfig,
+) -> tuple[np.ndarray, float, float, float]:
+    """Apply either one-sided TIS truncation or two-sided IcePop trust-region masking."""
+    active_raw = raw_ratios[valid_mask]
+    if cfg.mode == "tis":
+        weights = np.where(
+            valid_mask,
+            np.clip(raw_ratios, cfg.min_ratio, cfg.truncation_cap),
+            0.0,
+        )
+        high_frac = float(np.mean(active_raw > cfg.truncation_cap))
+        low_frac = float(np.mean(active_raw < cfg.min_ratio))
+        return weights, high_frac, low_frac, high_frac
+
+    if cfg.mode == "icepop":
+        in_band = valid_mask & (raw_ratios >= cfg.lower_bound) & (raw_ratios <= cfg.truncation_cap)
+        weights = np.where(in_band, raw_ratios, 0.0)
+        low_frac = float(np.mean(active_raw < cfg.lower_bound))
+        high_frac = float(np.mean(active_raw > cfg.truncation_cap))
+        total_masked = float(np.mean((active_raw < cfg.lower_bound) | (active_raw > cfg.truncation_cap)))
+        return weights, total_masked, low_frac, high_frac
+
+    raise ValueError(f"Unsupported rollout correction mode: {cfg.mode}")
+
+
 def compute_tis_weights(
     train_old_logprobs: np.ndarray,
     rollout_logprobs: np.ndarray,
     obs_mask: np.ndarray,
     config: TISConfig | None = None,
 ) -> TISOutput:
-    """Compute Truncated Importance Sampling weights and train-inference diagnostics.
+    """Compute TIS or IcePop rollout correction weights and TIM diagnostics.
 
     Strictly masks out observation/prompt/pad tokens (obs_mask == 0) before exponentiation.
     """
@@ -149,6 +182,8 @@ def compute_tis_weights(
             ratio_mean=1.0,
             ratio_p99=1.0,
             ratio_max=1.0,
+            masked_low_fraction=0.0,
+            masked_high_fraction=0.0,
         )
 
     active_log_diff = log_diff[active_bool]
@@ -159,44 +194,37 @@ def compute_tis_weights(
 
     if cfg.level == "token":
         raw_ratios = np.where(active_bool, np.exp(log_diff_clamped), 0.0)
-        weights = np.where(
-            active_bool,
-            np.clip(raw_ratios, cfg.min_ratio, cfg.truncation_cap),
-            0.0,
-        )
+        weights, clip_frac, low_frac, high_frac = _apply_correction(raw_ratios, active_bool, cfg)
         active_raw = raw_ratios[active_bool]
         active_w = weights[active_bool]
     elif cfg.level == "sequence_geo":
         seq_counts = np.sum(active_bool, axis=1)
         valid_seq = seq_counts > 0
         seq_log_diff = np.zeros(train_lp.shape[0], dtype=np.float64)
-        seq_log_diff[valid_seq] = (
-            np.sum(log_diff[valid_seq], axis=1) / seq_counts[valid_seq]
-        )
+        seq_log_diff[valid_seq] = np.sum(log_diff[valid_seq], axis=1) / seq_counts[valid_seq]
         seq_log_diff = np.clip(seq_log_diff, -cfg.log_ratio_clamp, cfg.log_ratio_clamp)
         raw_ratios = np.where(valid_seq, np.exp(seq_log_diff), 0.0)
-        weights = np.where(
-            valid_seq,
-            np.clip(raw_ratios, cfg.min_ratio, cfg.truncation_cap),
-            0.0,
-        )
+        weights, clip_frac, low_frac, high_frac = _apply_correction(raw_ratios, valid_seq, cfg)
         active_raw = raw_ratios[valid_seq]
         active_w = weights[valid_seq]
     else:
         raise ValueError(f"Unsupported TIS level: {cfg.level}")
 
-    clip_frac = float(np.mean(active_raw > cfg.truncation_cap))
+    # For IcePop, compute ESS over surviving unmasked weights so dropped tails don't look like low ESS
+    ess_target = active_w[active_w > 0.0] if cfg.mode == "icepop" else active_w
     return TISOutput(
         weights=weights,
         raw_ratios=raw_ratios,
         kl_rollout_to_train=kl_r2t,
         k3_mismatch_kl=k3_kl,
         mean_abs_logp_diff=mean_abs_diff,
-        ess_ratio=_kish_ess_ratio(active_w),
+        ess_ratio=_kish_ess_ratio(ess_target),
         clip_fraction=clip_frac,
         ratio_mean=float(np.mean(active_raw)),
         ratio_p99=float(np.percentile(active_raw, 99)),
         ratio_max=float(np.max(active_raw)),
+        masked_low_fraction=low_frac,
+        masked_high_fraction=high_frac,
     )
 
 
@@ -206,11 +234,7 @@ def filter_by_staleness(
     current_train_step: int,
     max_staleness: int,
 ) -> StalenessReport:
-    """Filter trajectories whose oldest active action token exceeds max_staleness.
-
-    For partial rollouts spanning multiple policy versions, staleness of a sample is
-    defined conservatively by its stalest (minimum) active action token version.
-    """
+    """Filter trajectories whose oldest active action token exceeds max_staleness."""
     versions = np.asarray(policy_versions, dtype=np.int64)
     mask = np.asarray(obs_mask, dtype=np.float64) > 0.0
     if versions.ndim != 2 or versions.shape != mask.shape:
