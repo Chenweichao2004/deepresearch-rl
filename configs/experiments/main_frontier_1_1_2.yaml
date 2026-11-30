@@ -10,12 +10,13 @@ experiment:
   id: "Main_Frontier_1_1_2"
   description: "Single flagship 2026 Frontier DeepResearch-RL run vs official Qwen3-4B Base"
 
-placement_4xa800_40gb:
+placement_4xa100_40gb:
   mode: "pipeline_1_rollout_1_teacher_2_train"
+  gpu_model: "NVIDIA A100-SXM4-40GB"
   rollout_gpus: [0]          # Qwen3-4B BF16 (~8GB weights + ~26GB KV cache) Async Partial Rollout
-  teacher_gpus: [1]          # Qwen3-14B FP8 (~15GB weights, single-pass prefill logprobs only)
+  teacher_gpus: [1]          # Qwen3-14B-AWQ (~10GB, A100 Marlin) or BF16 (~35GB prefill-only)
   train_gpus: [2, 3]         # Qwen3-4B FSDP2 full-param trainer (~16GB/GPU, zero CPU offload)
-  host_ram_budget_gb: 64
+  host_ram_budget_gb: 64     # 96GB recommended if price delta is small; 64GB works with Ray 8GB cap
   ray_object_store_gb: 8     # Hard cap via --object-store-memory=8589934592
   bm25_rss_ceiling_gb: 6     # SQLite FTS5 cache_size=1GB, mmap_size=0
   use_dynamic_bsz: true
@@ -23,8 +24,8 @@ placement_4xa800_40gb:
 
 models:
   actor_path: "Qwen/Qwen3-4B"
-  teacher_path: "Qwen/Qwen3-14B"
-  teacher_quantization: "fp8"
+  teacher_path: "Qwen/Qwen3-14B-AWQ"   # Or Qwen/Qwen3-14B with TEACHER_MODE=bf16 on A100
+  teacher_mode: "awq"                  # "awq" (Marlin ~10GB) | "bf16" (~35GB prefill-only)
   teacher_url: "http://127.0.0.1:8100/v1"
 
 data:

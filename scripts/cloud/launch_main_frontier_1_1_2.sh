@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# 2026 Frontier Single-Mainline Launch Script (1+1+2 on 4xA800-SXM4-40GB, 64GB Host RAM)
+# 2026 Frontier Single-Mainline Launch Script (1+1+2 on 4xA100-SXM4-40GB, 64GB/96GB Host RAM)
 #
 # GPU Allocation:
 #   GPU 0     : Qwen3-4B Async Partial Rollout (vLLM/SGLang)
-#   GPU 1     : Qwen3-14B FP8 Frozen OPDVR Teacher (start via scripts/cloud/start_teacher_14b_fp8.sh)
+#   GPU 1     : Qwen3-14B OPDVR Teacher (start via scripts/cloud/start_teacher_14b_a100.sh; AWQ or BF16)
 #   GPU 2, 3  : Qwen3-4B FSDP2 Full-Param Trainer (zero CPU offload)
 #
 # Pre-launch checklist:
 #   1. Start local BM25 server (<6GB RSS): python3 scripts/start_retrieval_server.py --index data/indexes/wiki_bm25.db
-#   2. Start GPU 1 Teacher:                bash scripts/cloud/start_teacher_14b_fp8.sh
+#   2. Start GPU 1 Teacher (A100 AWQ/BF16): TEACHER_MODE=awq bash scripts/cloud/start_teacher_14b_a100.sh
 #   3. Start Ray with 8GB Plasma cap:      ray start --head --num-gpus=3 --object-store-memory=8589934592
 #   4. Run pre-flight check:               PYTHONPATH=src python3 scripts/cloud/preflight_check.py --strict-cloud
 set -euo pipefail
