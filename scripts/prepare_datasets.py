@@ -64,17 +64,28 @@ def _run_smoke_mode(data_dir: Path) -> tuple[list[NormalizedQA], list[Normalized
     return hotpot + musique, twowiki + bamboogle, []
 
 
-def _load_with_fallbacks(candidates: list[tuple[str, str | None, str]]) -> list[dict[str, Any]]:
+def _load_with_fallbacks(
+    candidates: list[tuple[str, str | None, str, dict[str, str] | None]]
+    | list[tuple[str, str | None, str]],
+) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
     errors: list[str] = []
-    for repo_id, config_name, split_spec in candidates:
+    for item in candidates:
+        repo_id, config_name, split_spec = item[0], item[1], item[2]
+        data_files = item[3] if len(item) > 3 else None
         try:
-            print(f"  -> trying {repo_id} (config={config_name}, split={split_spec})...", flush=True)
+            print(
+                f"  -> trying {repo_id} (config={config_name}, split={split_spec}, data_files={data_files})...",
+                flush=True,
+            )
+            kwargs: dict[str, Any] = {"split": split_spec}
+            if data_files is not None:
+                kwargs["data_files"] = data_files
             if config_name is not None:
-                ds = load_dataset(repo_id, config_name, split=split_spec)
+                ds = load_dataset(repo_id, config_name, **kwargs)
             else:
-                ds = load_dataset(repo_id, split=split_spec)
+                ds = load_dataset(repo_id, **kwargs)
             rows = list(ds)
             print(f"     loaded {len(rows)} rows from {repo_id}", flush=True)
             return rows
@@ -124,12 +135,18 @@ def _run_hf_mode(
     raw_for_corpus.extend(mq_train_rows)
     raw_for_corpus.extend(mq_val_rows)
 
-    # 3. OOD: 2WikiMultiHopQA
+    # 3. OOD: 2WikiMultiHopQA (fetch ONLY the ~29MB validation parquet first to avoid 330MB unused train shards)
     print("[3/4] Loading 2WikiMultiHopQA (OOD val)...", flush=True)
     tw_rows = _load_with_fallbacks(
         [
-            ("framolfese/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]"),
-            ("xanhho/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]"),
+            (
+                "framolfese/2WikiMultihopQA",
+                None,
+                f"validation[:{eval_cap_per_ds}]",
+                {"validation": "data/validation-*.parquet"},
+            ),
+            ("framolfese/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]", None),
+            ("xanhho/2WikiMultihopQA", None, f"validation[:{eval_cap_per_ds}]", None),
         ]
     )
     val_all.extend(_normalize_list(tw_rows, normalize_twowiki_record, "val_ood"))
