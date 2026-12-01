@@ -199,9 +199,16 @@ class BM25DocumentStore:
         )
         conn.commit()
 
-    def add_documents(self, documents: Iterable[dict], batch_size: int = 2000) -> int:
-        """Stream-insert documents into both the document table and FTS5 index."""
+    def add_documents(
+        self,
+        documents: Iterable[dict],
+        batch_size: int = 2000,
+        log_every: int = 0,
+    ) -> int:
+        """Stream-insert documents into both the document table and FTS5 index in O(N) time."""
         conn = self._connect()
+        had_existing = self.num_documents() > 0
+        seen_in_fresh: set[str] = set()
         total = 0
         doc_rows: list[tuple[str, str, str, str, int]] = []
         fts_rows: list[tuple[str, str, str]] = []
@@ -211,26 +218,43 @@ class BM25DocumentStore:
             if not doc_rows:
                 return
             with conn:
+                if had_existing:
+                    # Check colliding doc_ids via indexed PK in safe 500-item chunks
+                    existing: list[tuple[str]] = []
+                    ids = [r[0] for r in doc_rows]
+                    for start in range(0, len(ids), 500):
+                        chunk = ids[start : start + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        existing.extend(
+                            (row[0],)
+                            for row in conn.execute(
+                                f"SELECT doc_id FROM docs WHERE doc_id IN ({placeholders})",
+                                chunk,
+                            ).fetchall()
+                        )
+                    if existing:
+                        conn.executemany("DELETE FROM docs_fts WHERE doc_id = ?", existing)
                 conn.executemany(
                     "INSERT OR REPLACE INTO docs(doc_id, title, url, content, char_len) "
                     "VALUES (?, ?, ?, ?, ?)",
                     doc_rows,
-                )
-                # Keep FTS synchronized for replaced doc_ids
-                conn.executemany(
-                    "DELETE FROM docs_fts WHERE doc_id = ?",
-                    [(r[0],) for r in doc_rows],
                 )
                 conn.executemany(
                     "INSERT INTO docs_fts(doc_id, title, content) VALUES (?, ?, ?)",
                     fts_rows,
                 )
             total += len(doc_rows)
+            if log_every > 0 and total % log_every < len(doc_rows):
+                print(f"  [bm25] indexed {total:,} documents...", flush=True)
             doc_rows.clear()
             fts_rows.clear()
 
         for idx, doc in enumerate(documents):
             doc_id = str(doc.get("doc_id") or doc.get("id") or f"doc_{idx}")
+            if not had_existing:
+                if doc_id in seen_in_fresh:
+                    continue
+                seen_in_fresh.add(doc_id)
             title = str(doc.get("title", "")).strip()
             content = str(doc.get("content") or doc.get("text") or "").strip()
             url = str(doc.get("url", "")).strip()

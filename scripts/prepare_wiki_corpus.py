@@ -84,7 +84,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     store = BM25DocumentStore(db_path=out_path, cache_mb=args.cache_mb, mmap_mb=0)
-    indexed = store.add_documents(stream, batch_size=args.batch_size)
+    indexed = store.add_documents(stream, batch_size=args.batch_size, log_every=20000)
     store.close()
     dt = time.perf_counter() - t0
     size_mb = out_path.stat().st_size / (1024 * 1024)
