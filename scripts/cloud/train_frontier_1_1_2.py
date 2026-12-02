@@ -66,7 +66,13 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 120.0) -
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip() else {}
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            # vLLM /v1/load_lora_adapter and /v1/unload_lora_adapter return plain-text "Success: ..."
+            return {"raw": raw.strip()}
 
 
 @dataclass
@@ -103,6 +109,7 @@ class PolicyVersionState:
         self._lock = threading.Lock()
         self._version = 0
         self._model_name = base_model
+        self._run_tag = f"r{int(time.time()) % 100000}"
         self._loaded_adapters: list[str] = []
 
     def current(self) -> tuple[int, str]:
@@ -111,7 +118,7 @@ class PolicyVersionState:
 
     def publish_lora(self, step: int, lora_dir: str) -> float:
         t0 = time.perf_counter()
-        adapter_name = f"policy_v{step}"
+        adapter_name = f"{self._run_tag}_v{step}"
         _http_post_json(
             f"{self.vllm_root}/v1/load_lora_adapter",
             {"lora_name": adapter_name, "lora_path": lora_dir},
@@ -883,7 +890,7 @@ def main() -> None:
             sync_s = 0.0
             if is_main:
                 assert policy_state is not None
-                lora_shm = f"/dev/shm/policy_v{step}"
+                lora_shm = f"/dev/shm/{policy_state._run_tag}_v{step}"
                 peft_model.save_pretrained(lora_shm)
                 sync_s = policy_state.publish_lora(step, lora_shm)
 
@@ -940,13 +947,13 @@ def main() -> None:
             tokenizer.save_pretrained(merged_dir)
             print(f"✅ Merged model saved at {merged_dir}", flush=True)
 
+        if world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
     finally:
         if producer is not None:
             producer.stop()
         if retrieval_client is not None:
             retrieval_client.close()
-        if world_size > 1 and dist.is_initialized():
-            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
