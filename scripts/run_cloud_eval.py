@@ -204,6 +204,8 @@ def main() -> None:
     parser.add_argument("--model", default="/data/models/Qwen3-4B")
     parser.add_argument("--workers", type=int, default=32, help="Concurrent evaluation threads")
     parser.add_argument("--max-turns", type=int, default=6)
+    parser.add_argument("--final-turn-prompt", action="store_true", default=True)
+    parser.add_argument("--no-final-turn-prompt", dest="final_turn_prompt", action="store_false")
     parser.add_argument("--max-per-ds", type=int, default=None, help="Optional cap per dataset")
     parser.add_argument("--resume", action="store_true", help="Reuse completed per-dataset JSONL files")
     parser.add_argument("--output-dir", required=True, help="Output directory for reports/logs")
@@ -230,7 +232,12 @@ def main() -> None:
             timeout=120.0,
         )
 
-    agent = DeepResearchAgent(backend=backend, retrieval_client=client, max_turns=args.max_turns)
+    agent = DeepResearchAgent(
+        backend=backend,
+        retrieval_client=client,
+        max_turns=args.max_turns,
+        final_turn_prompt=args.final_turn_prompt,
+    )
     grouped = load_verl_val_grouped(Path(args.val_jsonl), max_per_ds=args.max_per_ds)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

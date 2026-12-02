@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import datetime
 import json
+import math
 import os
 import queue
 import random
@@ -31,7 +32,8 @@ import time
 import traceback
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,7 +42,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from deepresearch_rl.algorithms.grpo_dapo_gspo import (
@@ -51,6 +53,7 @@ from deepresearch_rl.algorithms.grpo_dapo_gspo import (
 from deepresearch_rl.algorithms.obs_mask import validate_obs_mask
 from deepresearch_rl.algorithms.opd_rlvr import OPDConfig, compute_opd_rlvr_advantages
 from deepresearch_rl.algorithms.tis import TISConfig, compute_tis_weights, filter_by_staleness
+from deepresearch_rl.eval.agent import DeepResearchAgent, OpenAICompatibleBackend
 from deepresearch_rl.protocol import SYSTEM_PROMPT, format_tool_response, parse_model_turn
 from deepresearch_rl.retrieval.client import HTTPRetrievalClient, ResilientRetrievalClient
 from deepresearch_rl.rewards.qa_reward import compute_gca_reward
@@ -170,6 +173,7 @@ def generate_one_trajectory(
     max_turn_tokens: int,
     temperature: float,
     reward_mode: str,
+    final_turn_prompt: bool = True,
 ) -> RolloutTrajectory:
     """Run one multi-turn search+browse trajectory on GPU 0 + optional GPU 1 teacher scoring."""
     question = prompt_item["question"]
@@ -289,7 +293,14 @@ def generate_one_trajectory(
             )
 
         transcript_parts.append(obs_text)
-        obs_wrapped = f"<|im_end|>\n<|im_start|>user\n{obs_text}<|im_end|>\n<|im_start|>assistant\n"
+        obs_for_model = obs_text
+        if final_turn_prompt and _turn == max_turns - 2:
+            obs_for_model = (
+                f"{obs_text}\n"
+                "[Budget Notice: This is your FINAL turn. Do NOT call any more tools. "
+                "Synthesize the evidence above and output your concise final answer inside <answer>...</answer> now.]"
+            )
+        obs_wrapped = f"<|im_end|>\n<|im_start|>user\n{obs_for_model}<|im_end|>\n<|im_start|>assistant\n"
         obs_ids = tokenizer.encode(obs_wrapped, add_special_tokens=False)
         obs_keep = min(len(obs_ids), max_seq_len - len(token_ids))
         if obs_keep <= 0:
@@ -304,7 +315,12 @@ def generate_one_trajectory(
         rb = compute_gca_reward(full_transcript, answers)
     else:
         rb = compute_gca_reward(
-            full_transcript, answers, evidence_bonus=0.0, duplicate_penalty=0.0, under_search_penalty=0.0
+            full_transcript,
+            answers,
+            evidence_bonus=0.0,
+            duplicate_penalty=0.0,
+            under_search_penalty=0.0,
+            missing_answer_penalty=0.0,
         )
 
     # Score teacher logprobs asynchronously on GPU 1 while GPU 2-3 trains!
@@ -367,6 +383,114 @@ def load_train_prompts(jsonl_path: Path, seed: int) -> list[dict[str, Any]]:
     return items
 
 
+def load_val_subset(jsonl_path: Path, max_per_ds: int = 50) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            ds = str(row.get("data_source") or row.get("extra_info", {}).get("dataset") or "unknown")
+            if max_per_ds > 0 and len(grouped[ds]) >= max_per_ds:
+                continue
+            question = ""
+            for m in reversed(row.get("prompt", [])):
+                if m.get("role") == "user":
+                    question = str(m.get("content", "")).strip()
+                    break
+            answers = list(row.get("reward_model", {}).get("ground_truth", {}).get("answers", []))
+            if question and answers:
+                grouped[ds].append(
+                    {
+                        "id": str(row.get("extra_info", {}).get("id") or f"{ds}_{idx}"),
+                        "dataset": ds,
+                        "question": question,
+                        "answers": answers,
+                    }
+                )
+    return dict(grouped)
+
+
+def run_online_mini_eval(
+    val_grouped: dict[str, list[dict[str, Any]]],
+    rollout_vllm_url: str,
+    active_model_name: str,
+    retrieval_client: ResilientRetrievalClient,
+    max_turns: int,
+    final_turn_prompt: bool,
+    workers: int = 16,
+) -> dict[str, Any]:
+    """Run fast greedy mini-validation on GPU 0 using the active hot-swapped LoRA adapter."""
+    t0 = time.perf_counter()
+    backend = OpenAICompatibleBackend(
+        base_url=rollout_vllm_url,
+        model=active_model_name,
+        temperature=0.0,
+        max_tokens=1024,
+        timeout=120.0,
+    )
+    agent = DeepResearchAgent(
+        backend=backend,
+        retrieval_client=retrieval_client,
+        max_turns=max_turns,
+        final_turn_prompt=final_turn_prompt,
+    )
+    per_ds: dict[str, dict[str, float]] = {}
+
+    def _eval_one(ds: str, item: dict[str, Any]) -> Any:
+        traj = agent.run(
+            sample_id=item["id"],
+            dataset=ds,
+            question=item["question"],
+            ground_truths=item["answers"],
+        )
+        return compute_gca_reward(traj.full_transcript, item["answers"])
+
+    for ds_name, items in val_grouped.items():
+        if not items:
+            continue
+        em_s = f1_s = gem_s = evid_s = fmt_s = 0.0
+        tot_calls = dup_calls = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs = [pool.submit(_eval_one, ds_name, it) for it in items]
+            for fut in as_completed(futs):
+                rb = fut.result()
+                em_s += rb.em
+                f1_s += rb.f1
+                gem_s += rb.grounded_em
+                evid_s += rb.evidence_covered
+                fmt_s += 1.0 if rb.format_valid else 0.0
+                tot_calls += rb.total_tool_calls
+                dup_calls += rb.duplicate_tool_calls
+        n = len(items)
+        per_ds[ds_name] = {
+            "n": n,
+            "em": em_s / n,
+            "f1": f1_s / n,
+            "grounded_em": gem_s / n,
+            "evid_cov": evid_s / n,
+            "format": fmt_s / n,
+            "dup_call_rate": float(dup_calls / tot_calls) if tot_calls > 0 else 0.0,
+        }
+
+    ds_vals = list(per_ds.values())
+    macro_em = float(np.mean([v["em"] for v in ds_vals])) if ds_vals else 0.0
+    macro_f1 = float(np.mean([v["f1"] for v in ds_vals])) if ds_vals else 0.0
+    macro_gem = float(np.mean([v["grounded_em"] for v in ds_vals])) if ds_vals else 0.0
+    macro_fmt = float(np.mean([v["format"] for v in ds_vals])) if ds_vals else 0.0
+    macro_dup = float(np.mean([v["dup_call_rate"] for v in ds_vals])) if ds_vals else 0.0
+    return {
+        "model": active_model_name,
+        "macro_em": macro_em,
+        "macro_f1": macro_f1,
+        "macro_grounded_em": macro_gem,
+        "macro_format": macro_fmt,
+        "macro_dup_call_rate": macro_dup,
+        "elapsed_s": time.perf_counter() - t0,
+        "per_dataset": per_ds,
+    }
+
+
 class AsyncRolloutProducer:
     """Background producer generating groups on GPU 0 + scoring OPDVR teacher on GPU 1."""
 
@@ -386,6 +510,7 @@ class AsyncRolloutProducer:
         max_turn_tokens: int,
         temperature: float,
         reward_mode: str,
+        final_turn_prompt: bool = True,
         prefetch_batches: int = 2,
     ) -> None:
         self.prompts = prompts
@@ -402,6 +527,7 @@ class AsyncRolloutProducer:
         self.max_turn_tokens = max_turn_tokens
         self.temperature = temperature
         self.reward_mode = reward_mode
+        self.final_turn_prompt = final_turn_prompt
 
         self.queue: queue.Queue[list[RolloutTrajectory]] = queue.Queue(maxsize=max(1, prefetch_batches))
         self._stop = threading.Event()
@@ -413,8 +539,16 @@ class AsyncRolloutProducer:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, join_timeout: float = 5.0) -> None:
         self._stop.set()
+        # Drain queue so producer unblocks immediately if waiting on queue.put()
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=join_timeout)
 
     def _next_batch(self) -> list[RolloutTrajectory]:
         jobs: list[tuple[dict[str, Any], int]] = []
@@ -442,6 +576,7 @@ class AsyncRolloutProducer:
                     self.max_turn_tokens,
                     self.temperature,
                     self.reward_mode,
+                    self.final_turn_prompt,
                 )
                 for p, gid in jobs
             ]
@@ -452,6 +587,8 @@ class AsyncRolloutProducer:
             try:
                 t0 = time.perf_counter()
                 batch = self._next_batch()
+                if self._stop.is_set():
+                    return
                 dt = time.perf_counter() - t0
                 print(
                     f"  [AsyncRollout] generated {len(batch)} trajectories "
@@ -459,6 +596,8 @@ class AsyncRolloutProducer:
                     flush=True,
                 )
             except BaseException as exc:  # noqa: BLE001
+                if self._stop.is_set():
+                    return
                 traceback.print_exc()
                 self.queue.put(exc)  # type: ignore[arg-type]
                 return
@@ -518,22 +657,28 @@ def main() -> None:
     parser.add_argument("--actor-model", default="/data/models/Qwen3-4B")
     parser.add_argument("--teacher-model", default="/data/models/Qwen3-14B-AWQ")
     parser.add_argument("--train-jsonl", default="/data/datasets/processed/train_hotpot_musique.jsonl")
+    parser.add_argument("--val-jsonl", default="", help="Optional val JSONL for periodic online mini-eval")
+    parser.add_argument("--eval-every", type=int, default=50, help="Run mini-val every N steps (0=off)")
+    parser.add_argument("--eval-samples-per-ds", type=int, default=50, help="Samples per dataset in mini-val")
     parser.add_argument("--rollout-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--teacher-url", default="http://127.0.0.1:8100/v1")
     parser.add_argument("--retrieval-url", default="http://127.0.0.1:8080")
     parser.add_argument("--output-dir", default="/data/outputs/train_frontier_1_1_2")
     parser.add_argument("--ckpt-dir", default="/data/checkpoints/frontier_1_1_2")
+    parser.add_argument("--resume-from-lora", default="", help="Optional existing LoRA adapter dir to resume")
     parser.add_argument("--total-steps", type=int, default=120)
     parser.add_argument("--prompts-per-step", type=int, default=8)
     parser.add_argument("--group-size", type=int, default=6)
     parser.add_argument("--rollout-workers", type=int, default=24)
-    parser.add_argument("--max-turns", type=int, default=6)
-    parser.add_argument("--max-seq-len", type=int, default=4096)
+    parser.add_argument("--max-turns", type=int, default=8)
+    parser.add_argument("--max-seq-len", type=int, default=6144)
     parser.add_argument("--max-turn-tokens", type=int, default=768)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--min-lr", type=float, default=2e-6)
+    parser.add_argument("--warmup-steps", type=int, default=15)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--loss-mode", choices=["dapo", "gspo"], default="dapo")
     parser.add_argument("--correction-mode", choices=["icepop", "tis", "raw"], default="icepop")
     parser.add_argument("--icepop-low", type=float, default=0.5)
@@ -543,11 +688,14 @@ def main() -> None:
     parser.add_argument("--opd-weight-init", type=float, default=0.25)
     parser.add_argument("--opd-weight-final", type=float, default=0.05)
     parser.add_argument("--reward-mode", choices=["gca", "qa"], default="gca")
+    parser.add_argument("--final-turn-prompt", action="store_true", default=True)
+    parser.add_argument("--no-final-turn-prompt", dest="final_turn_prompt", action="store_false")
     parser.add_argument("--dynamic-sampling", action="store_true", default=True)
     parser.add_argument("--no-dynamic-sampling", dest="dynamic_sampling", action="store_false")
     parser.add_argument("--async-prefetch", type=int, default=2, help="0=sync, >=1=async prefetch")
-    parser.add_argument("--save-every", type=int, default=30)
+    parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--merge-final", action="store_true", default=True)
+    parser.add_argument("--no-merge-final", dest="merge_final", action="store_false")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -569,9 +717,10 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         print(
-            f"=== Starting 2026 Frontier 1+1+2 Trainer (world_size={world_size}, "
+            f"=== Starting 2026 Frontier V2 1+1+2 Trainer (world_size={world_size}, "
             f"loss={args.loss_mode}, corr={args.correction_mode}, opd={args.opd_mode}, "
-            f"reward={args.reward_mode}, steps={args.total_steps}) ===",
+            f"reward={args.reward_mode}, r={args.lora_rank}, turns={args.max_turns}, "
+            f"seq={args.max_seq_len}, steps={args.total_steps}, final_turn={args.final_turn_prompt}) ===",
             flush=True,
         )
 
@@ -584,15 +733,20 @@ def main() -> None:
     base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     base_model.enable_input_require_grads()
 
-    lora_cfg = LoraConfig(
-        r=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=0.0,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
-    peft_model = get_peft_model(base_model, lora_cfg)
+    if args.resume_from_lora:
+        peft_model = PeftModel.from_pretrained(base_model, args.resume_from_lora, is_trainable=True)
+        if is_main:
+            print(f"  -> resumed trainable LoRA weights from {args.resume_from_lora}", flush=True)
+    else:
+        lora_cfg = LoraConfig(
+            r=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        peft_model = get_peft_model(base_model, lora_cfg)
     if is_main:
         peft_model.print_trainable_parameters()
 
@@ -608,13 +762,37 @@ def main() -> None:
         weight_decay=0.01,
     )
 
+    def _lr_lambda(step_idx: int) -> float:
+        warmup = max(0, args.warmup_steps)
+        min_ratio = max(0.0, min(1.0, args.min_lr / max(args.lr, 1e-12)))
+        if warmup > 0 and step_idx < warmup:
+            return 0.1 + 0.9 * (step_idx + 1) / warmup
+        denom = max(1, args.total_steps - warmup)
+        progress = min(1.0, max(0.0, (step_idx - warmup) / denom))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
     policy_state: PolicyVersionState | None = None
     producer: AsyncRolloutProducer | None = None
     retrieval_client: ResilientRetrievalClient | None = None
+    val_grouped: dict[str, list[dict[str, Any]]] | None = None
+    val_metrics_path = out_dir / "val_metrics.jsonl"
+    best_val_gem = -1.0
+    best_val_em = -1.0
+    best_step = 0
 
     if is_main:
         prompts = load_train_prompts(Path(args.train_jsonl), seed=args.seed)
         policy_state = PolicyVersionState(args.actor_model, args.rollout_url)
+        if args.resume_from_lora:
+            init_sync = policy_state.publish_lora(0, args.resume_from_lora)
+            print(f"  -> published resumed LoRA to GPU 0 vLLM in {init_sync:.2f}s", flush=True)
+        if args.val_jsonl and args.eval_every > 0 and Path(args.val_jsonl).exists():
+            val_grouped = load_val_subset(Path(args.val_jsonl), max_per_ds=args.eval_samples_per_ds)
+            tot_val = sum(len(v) for v in val_grouped.values())
+            print(f"  -> loaded {tot_val} online validation samples across {list(val_grouped.keys())}", flush=True)
         retrieval_client = ResilientRetrievalClient(
             inner=HTTPRetrievalClient(args.retrieval_url, timeout=15.0),
             max_cache_size=32768,
@@ -641,6 +819,7 @@ def main() -> None:
             max_turn_tokens=args.max_turn_tokens,
             temperature=args.temperature,
             reward_mode=args.reward_mode,
+            final_turn_prompt=args.final_turn_prompt,
             prefetch_batches=max(1, args.async_prefetch),
         )
         if args.async_prefetch > 0:
@@ -882,9 +1061,15 @@ def main() -> None:
                     step_loss_val += float(loss_i.detach().item())
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+            current_lr = float(optimizer.param_groups[0]["lr"])
             optimizer.step()
+            scheduler.step()
             if is_main and step == 1:
-                print(f"  [Step 1] backward + optimizer.step done (grad_norm={grad_norm:.3f}); syncing LoRA to GPU 0...", flush=True)
+                print(
+                    f"  [Step 1] backward + optimizer.step done (grad_norm={grad_norm:.3f}, lr={current_lr:.2e}); "
+                    "syncing LoRA to GPU 0...",
+                    flush=True,
+                )
 
             # 4. Publish updated LoRA weights to GPU 0 vLLM (~0.2s hot-swap, zero restart!)
             sync_s = 0.0
@@ -900,6 +1085,7 @@ def main() -> None:
                     **step_stats,
                     "loss": step_loss_val,
                     "grad_norm": grad_norm,
+                    "lr": current_lr,
                     "tis/kl_rollout_to_train": tis_out.kl_rollout_to_train,
                     "tis/mean_abs_logp_diff": tis_out.mean_abs_logp_diff,
                     "tis/ess_ratio": tis_out.ess_ratio,
@@ -922,10 +1108,10 @@ def main() -> None:
                     f"[Step {step:3d}/{args.total_steps}] "
                     f"Rew={record['reward_mean']:.3f} EM={record['em_mean']:.3f} "
                     f"GEM={record['grounded_em']:.3f} Evid={record['evid_cov']:.3f} "
-                    f"Dup={record['dup_call_rate']*100:.1f}% "
+                    f"Fmt={record['format_rate']*100:.0f}% Dup={record['dup_call_rate']*100:.1f}% "
                     f"S/B={record['avg_search']:.2f}/{record['avg_browse']:.2f} | "
                     f"ESS={tis_out.ess_ratio:.3f} Mask={tis_out.clip_fraction:.3f} "
-                    f"TIM_L1={tis_out.mean_abs_logp_diff:.3f} Grad={grad_norm:.2f} | "
+                    f"TIM_L1={tis_out.mean_abs_logp_diff:.3f} Grad={grad_norm:.2f} LR={current_lr:.1e} | "
                     f"OPD_gate={opd_gate_zero:.2f} Imb={step_stats['imb_before']*100:.1f}%->{step_stats['imb_after']*100:.1f}% "
                     f"Sync={sync_s:.2f}s {tok_per_s:.0f}tok/s ({wall_s:.1f}s)",
                     flush=True,
@@ -936,8 +1122,56 @@ def main() -> None:
                     peft_model.save_pretrained(save_path)
                     print(f"  -> saved LoRA checkpoint to {save_path}", flush=True)
 
+                if (
+                    val_grouped is not None
+                    and retrieval_client is not None
+                    and args.eval_every > 0
+                    and (step % args.eval_every == 0 or step == args.total_steps)
+                ):
+                    _, active_model = policy_state.current()
+                    val_res = run_online_mini_eval(
+                        val_grouped=val_grouped,
+                        rollout_vllm_url=args.rollout_url,
+                        active_model_name=active_model,
+                        retrieval_client=retrieval_client,
+                        max_turns=args.max_turns,
+                        final_turn_prompt=args.final_turn_prompt,
+                        workers=16,
+                    )
+                    val_res["step"] = step
+                    with val_metrics_path.open("a", encoding="utf-8") as vf:
+                        vf.write(json.dumps(val_res, ensure_ascii=False) + "\n")
+                    ds_brief = " ".join(
+                        f"{d[:4]}={v['em']:.3f}/{v['grounded_em']:.3f}"
+                        for d, v in val_res["per_dataset"].items()
+                    )
+                    print(
+                        f"  [MiniVal Step {step:3d}] Macro EM={val_res['macro_em']:.3f} "
+                        f"GEM={val_res['macro_grounded_em']:.3f} Fmt={val_res['macro_format']*100:.1f}% "
+                        f"Dup={val_res['macro_dup_call_rate']*100:.1f}% ({val_res['elapsed_s']:.1f}s) | {ds_brief}",
+                        flush=True,
+                    )
+                    is_better = (val_res["macro_grounded_em"] > best_val_gem) or (
+                        val_res["macro_grounded_em"] == best_val_gem and val_res["macro_em"] > best_val_em
+                    )
+                    if is_better:
+                        best_val_gem = val_res["macro_grounded_em"]
+                        best_val_em = val_res["macro_em"]
+                        best_step = step
+                        best_dir = ckpt_dir / "best_lora"
+                        peft_model.save_pretrained(best_dir)
+                        print(
+                            f"  ⭐ New best validation (step={step}, Macro GEM={best_val_gem:.3f}, EM={best_val_em:.3f}) -> {best_dir}",
+                            flush=True,
+                        )
+
             if world_size > 1:
                 dist.barrier()
+
+        # Stop background producer BEFORE merging or shutting down process group to prevent daemon tracebacks
+        if producer is not None:
+            producer.stop(join_timeout=5.0)
+            producer = None
 
         if is_main and args.merge_final:
             merged_dir = ckpt_dir / "merged_final"
@@ -946,12 +1180,18 @@ def main() -> None:
             merged.save_pretrained(merged_dir)
             tokenizer.save_pretrained(merged_dir)
             print(f"✅ Merged model saved at {merged_dir}", flush=True)
+            if best_step > 0:
+                print(
+                    f"ℹ️  Best online mini-val was at step {best_step} "
+                    f"(Macro GEM={best_val_gem:.3f}, EM={best_val_em:.3f}; adapter saved at {ckpt_dir / 'best_lora'})",
+                    flush=True,
+                )
 
         if world_size > 1 and dist.is_initialized():
             dist.destroy_process_group()
     finally:
         if producer is not None:
-            producer.stop()
+            producer.stop(join_timeout=3.0)
         if retrieval_client is not None:
             retrieval_client.close()
 

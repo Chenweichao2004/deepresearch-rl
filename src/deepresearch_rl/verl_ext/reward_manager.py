@@ -37,8 +37,9 @@ def compute_score(
             f1_weight=float(cfg.get("f1_weight", 0.5)),
             format_bonus=float(cfg.get("format_bonus", 0.1)),
             evidence_bonus=float(cfg.get("evidence_bonus", 0.15)),
-            duplicate_penalty=float(cfg.get("duplicate_penalty", 0.05)),
+            duplicate_penalty=float(cfg.get("duplicate_penalty", 0.20)),
             under_search_penalty=float(cfg.get("under_search_penalty", 0.05)),
+            missing_answer_penalty=float(cfg.get("missing_answer_penalty", 0.35)),
         )
     else:
         breakdown = compute_qa_reward(
@@ -50,5 +51,6 @@ def compute_score(
             evidence_bonus=float(cfg.get("evidence_bonus", 0.0)),
             duplicate_penalty=float(cfg.get("duplicate_penalty", 0.0)),
             under_search_penalty=float(cfg.get("under_search_penalty", 0.0)),
+            missing_answer_penalty=float(cfg.get("missing_answer_penalty", 0.0)),
         )
     return breakdown.total_reward

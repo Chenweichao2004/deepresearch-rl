@@ -205,17 +205,24 @@ def compute_qa_reward(
     evidence_bonus: float = 0.0,
     duplicate_penalty: float = 0.0,
     under_search_penalty: float = 0.0,
+    missing_answer_penalty: float = 0.0,
 ) -> RewardBreakdown:
-    """Compute RLVR verifiable outcome reward + optional GCA evidence & efficiency shaping."""
+    """Compute RLVR verifiable outcome reward + optional GCA v2 evidence & efficiency shaping."""
     behavior = analyze_trajectory_behavior(solution_text)
     evid = compute_evidence_coverage(solution_text, ground_truths)
     extracted = extract_final_answer(solution_text)
 
     if extracted is None or not extracted.strip():
-        # Still allow small partial exploration reward if evidence was retrieved under GCA
-        partial = (0.3 * evidence_bonus * evid) - (duplicate_penalty * behavior.duplicate_tool_calls)
+        # GCA v2 anti-hacking: never reward missing/empty <answer>; penalize timeout & loops negatively
+        if missing_answer_penalty > 0.0 or duplicate_penalty > 0.0:
+            total_missing = max(
+                -0.6,
+                -missing_answer_penalty - (duplicate_penalty * behavior.duplicate_tool_calls),
+            )
+        else:
+            total_missing = 0.0
         return RewardBreakdown(
-            total_reward=float(max(0.0, partial)),
+            total_reward=float(total_missing),
             em=0.0,
             f1=0.0,
             cover_em=0.0,
@@ -244,10 +251,12 @@ def compute_qa_reward(
     under_search_term = (
         under_search_penalty if (under_search_penalty > 0.0 and behavior.total_tool_calls == 0) else 0.0
     )
-    # - Penalty for redundant duplicate tool calls (anti reward hacking)
+    # - Penalty for redundant duplicate tool calls (anti reward hacking, allowed to go negative!)
     dup_term = duplicate_penalty * behavior.duplicate_tool_calls
 
-    total = max(0.0, accuracy_reward + fmt_bonus + evid_term - under_search_term - dup_term)
+    raw_total = accuracy_reward + fmt_bonus + evid_term - under_search_term - dup_term
+    floor = -0.5 if (duplicate_penalty > 0.0 or under_search_penalty > 0.0) else 0.0
+    total = max(floor, raw_total)
     return RewardBreakdown(
         total_reward=float(total),
         em=float(em),
@@ -270,10 +279,17 @@ def compute_gca_reward(
     f1_weight: float = 0.5,
     format_bonus: float = 0.1,
     evidence_bonus: float = 0.15,
-    duplicate_penalty: float = 0.05,
+    duplicate_penalty: float = 0.20,
     under_search_penalty: float = 0.05,
+    missing_answer_penalty: float = 0.35,
 ) -> RewardBreakdown:
-    """2026 Frontier GCA (Grounded Credit Assignment) hierarchical reward preset."""
+    """2026 Frontier GCA v2 (Grounded Credit Assignment) hierarchical reward preset.
+
+    Hardened against V1 over-search / timeout hacking:
+      - Missing/empty <answer> incurs -0.35 (plus -0.20 per duplicate call, floor -0.60)
+      - Duplicate search/browse calls incur -0.20 each (unclamped below 0 so wrong-answer loops lose to clean attempts)
+      - Grounded correct answers earn +0.15 evidence bonus (max 1.25)
+    """
     return compute_qa_reward(
         solution_text=solution_text,
         ground_truths=ground_truths,
@@ -283,4 +299,5 @@ def compute_gca_reward(
         evidence_bonus=evidence_bonus,
         duplicate_penalty=duplicate_penalty,
         under_search_penalty=under_search_penalty,
+        missing_answer_penalty=missing_answer_penalty,
     )

@@ -116,25 +116,41 @@ make day2-all    # 一键跑完数据准备演习 + Pre-Flight 体检 + 8 线程
 
 ---
 
-## 6. 当前云端落地进度与下一对话接管清单（Handoff Checklist）
+## 6. 云端 4×A100 实验进展与 V2 冲榜清单
 
 ### 已完成 ✅
-1. **Day 1–Day 3 代码与单测全部完成并推至 GitHub**（35/35 tests pass）：包含全部核心算法（Obs Mask / DAPO+GSPO / OPDVR / IcePop+TIS）、GCA 证据分层奖励、Eval 行为面板、缓存重试检索客户端、数据清洗管道与 `verl` 桥接层。
-2. **云端统一镜像无卡机已建好**：挂载 250GB 持久化数据盘至 `/data`（目录结构 `/data/{models,datasets,indexes,checkpoints,hf_cache,logs}`），已拉取代码至 `/data/deepresearch-rl`。
-3. **后台全自动准备脚本 `/data/resume_all.sh` 正在执行中**（日志位于 `/data/logs/resume_all.log`），依次完成：
-   * `[1/6]` `uv` 安装 `vllm` + `torch` + `transformers` + `datasets` + `pyarrow` + `modelscope` + `ray` + `wandb`
-   * `[2/6]` 安装 `verl`（PyPI 或源码 fallback 至 `/data/verl`）
-   * `[3/6]` 清理 pip/uv 缓存
-   * `[4/6]` ModelScope 下载 `Qwen3-4B` $\rightarrow$ `/data/models/Qwen3-4B`、`Qwen3-14B-AWQ` $\rightarrow$ `/data/models/Qwen3-14B-AWQ`
-   * `[5/6]` 生成 4 榜单 `verl` Parquet $\rightarrow$ `/data/datasets/processed/`
-   * `[6/6]` 构建 134,502 篇 BM25 索引 $\rightarrow$ `/data/indexes/wiki_bm25.db`
+1. **端到端云端基础设施就绪**：250GB `/data` 数据盘持久化存放 `Qwen3-4B`、`Qwen3-14B-AWQ`、4 榜单 Parquet（12,001 train / 1,377 val）、137,432 篇 SQLite FTS5 BM25 索引（`491 MB` RSS，`Search P50=33.8ms`，`Browse P50=0.05ms`）。
+2. **4×A100 V1（80 steps / ~1 小时）实测对比 `Qwen3-4B Base`（1,377 题 4 榜单）**：
 
-### 下一步待执行（接管 AI 从这里继续）⏭️
-1. **验收无卡准备产物**：检查 `/data/logs/resume_all.log` 确认出现 `=== ALL DONE! ===`，核对 `du -sh /data/models/* /data/datasets/processed/* /data/indexes/*`，确认无卡机 `verl` + `vllm` 均能正常 `import`（注意默认环境为 Python 3.14，若 `verl` 存在 3.14 兼容性问题则切 `conda` 建 Python 3.11 环境于 `/data/conda_envs/verl`）。
-2. **切换至 4×A100-40GB 节点**（挂载同一 `/data` 数据盘，建议主机内存 96GB 或按 64GB 防 OOM 配置）：
-   * 起本地 BM25 服务（`127.0.0.1:8080`）+ 启动 Ray（`--object-store-memory=8589934592`）+ 跑 `scripts/cloud/preflight_check.py --strict-cloud`；
-   * 评测官方 **`Qwen3-4B Base`** 拿到 4 榜单（ID + OOD）基线 `EM / F1 / Evid Cov / Grounded EM / Dup Call%`；
-   * 应用 [docs/verl_patch_guide.md](docs/verl_patch_guide.md) 的 4 处最小 `verl` Hook，起 GPU 1 `Qwen3-14B-AWQ` 老师服务；
-   * 跑 **5-step Dry-run**（验证显存、内存、OPDVR、IcePop、BM25 延迟全健康）；
-   * 跑 **30-step D1 短测**（`Raw IS vs TIS vs IcePop`）+ **5-step D2 系统测速**（同步 vs 异步吞吐、`balance_batch` 负载不均率）；
-   * 跑 **1+1+2 主线正式训练（300–400 steps）** 并评测最终模型对比 Base 涨点！
+| Dataset | Split | Base EM / GEM | V1 (80 steps) EM / GEM | V1 暴露问题（V2 针对性修复） |
+| :--- | :---: | :---: | :---: | :--- |
+| HotpotQA (500) | ID | 0.194 / 0.176 | **0.332** / **0.302** (+13.8pp) | Format 99.4%→81.6%，Dup 7.0% |
+| MuSiQue (252) | ID | 0.079 / 0.060 | **0.139** / **0.131** (2.2×) | Format 98.8%→62.7%，Dup 16.7% |
+| 2WikiMultiHopQA (500) | OOD | 0.082 / 0.064 | **0.370** / **0.338** (**4.5× / 5.3×**) | Format 99.4%→72.2%，Dup 7.9% |
+| Bamboogle (125) | OOD | 0.200 / 0.088 | 0.144 / 0.080 | 137k 语料覆盖率仅 16.8% + Format 43.2% + Dup 31.5% |
+| **Macro Avg** | ALL | 0.139 / 0.097 | **0.246** / **0.213** (**+10.7pp / 2.2×**) | 仅训 80 步（仍在上升期），存在 Over-search 奖励漏洞 |
+
+3. **V2 SOTA 代码升级全部就绪**：
+   * **GCA v2 防 Reward Hacking**：缺失 `<answer>` 改为严格负奖励 `-0.35`（彻底封堵超时刷分），重复调用惩罚提升 4× 至 `-0.20` 且不再截断于 0；
+   * **训练/评测末轮收口一致**：`generate_one_trajectory` 与 `DeepResearchAgent` 均支持 `final_turn_prompt=True`（倒数第 2 轮注入 `[Budget Notice]`，且严格 `obs_mask=0`）；
+   * **V2 大容量长训配置**：LoRA `r=64 / alpha=128`、`max_turns=8`、`max_seq_len=6144`、`12×8=96` 批大小、Linear Warmup + Cosine LR、每 50 步在线 Greedy Mini-Val 自动追踪 `best_lora`、`--resume-from-lora` 断点续训；
+   * **一键脚本**：[start_all_services.sh](scripts/cloud/start_all_services.sh)、[upgrade_corpus_wiki18.sh](scripts/cloud/upgrade_corpus_wiki18.sh)、[run_v2_mainline.sh](scripts/cloud/run_v2_mainline.sh)、[run_d1_d2_diagnostics.sh](scripts/cloud/run_d1_d2_diagnostics.sh)、[analyze_results.py](scripts/analyze_results.py)。
+
+### 下一步待执行（4×A100 节点开机后一键运行）⏭️
+```bash
+# 1. 拉取 V2 最新代码
+cd /data/deepresearch-rl && git pull
+
+# 2. （可选，强烈推荐提升 Bamboogle 覆盖率）合并 wiki18_100w 到 BM25 库
+bash scripts/cloud/upgrade_corpus_wiki18.sh
+
+# 3. 3 步快速冒烟验证 V2 配置（r=64, max_seq_len=6144, final_turn_prompt, GCA v2）
+TOTAL_STEPS=3 EVAL_EVERY=0 SKIP_FINAL_EVAL=1 RUN_NAME=dryrun_v2 bash scripts/cloud/run_v2_mainline.sh
+
+# 4. 挂 tmux 跑满 V2 250 步主线训练 + 自动全量 1,377 题评测（约 7-9 小时）
+#    若已升级 wiki18，加 BM25_DB=/data/indexes/wiki_full_bm25.db
+bash scripts/cloud/run_v2_mainline.sh
+
+# 5. 跑 15-20 分钟 D1 (Raw/TIS/IcePop) + D2 (Sync/Async + Seq Balancing) 实测对照
+bash scripts/cloud/run_d1_d2_diagnostics.sh
+```
