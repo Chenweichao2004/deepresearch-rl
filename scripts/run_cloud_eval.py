@@ -65,6 +65,54 @@ def load_verl_val_grouped(
     return dict(grouped)
 
 
+def _report_from_cached_jsonl(
+    dataset_name: str,
+    jsonl_path: Path,
+) -> DatasetEvalReport:
+    split_type = "OOD" if dataset_name in OOD_DATASETS else "ID"
+    em_sum = f1_sum = cov_sum = evid_sum = grounded_sum = rew_sum = fmt_sum = 0.0
+    total_tool_calls = total_dup_calls = turns_sum = search_sum = browse_sum = 0
+    count = 0
+    with jsonl_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            rew = rec["reward"]
+            em_sum += float(rew["em"])
+            f1_sum += float(rew["f1"])
+            cov_sum += float(rew["cover_em"])
+            evid_sum += float(rew.get("evidence_covered", 0.0))
+            grounded_sum += float(rew.get("grounded_em", 0.0))
+            total_tool_calls += int(rew.get("total_tool_calls", 0))
+            total_dup_calls += int(rew.get("duplicate_tool_calls", 0))
+            rew_sum += float(rew["total_reward"])
+            fmt_sum += 1.0 if rew.get("format_valid") else 0.0
+            turns_sum += len(rec.get("turns", []))
+            search_sum += int(rec.get("num_search_calls", 0))
+            browse_sum += int(rec.get("num_browse_calls", 0))
+            count += 1
+    n = max(1, count)
+    dup_rate = float(total_dup_calls / total_tool_calls) if total_tool_calls > 0 else 0.0
+    return DatasetEvalReport(
+        dataset=dataset_name,
+        split_type=split_type,
+        num_samples=count,
+        em=em_sum / n,
+        f1=f1_sum / n,
+        cover_em=cov_sum / n,
+        evidence_coverage=evid_sum / n,
+        grounded_em=grounded_sum / n,
+        duplicate_call_rate=dup_rate,
+        avg_reward=rew_sum / n,
+        format_compliance=fmt_sum / n,
+        avg_turns=turns_sum / n,
+        avg_search_calls=search_sum / n,
+        avg_browse_calls=browse_sum / n,
+        elapsed_s=0.0,
+    )
+
+
 def evaluate_dataset_concurrent(
     dataset_name: str,
     samples: list[QASample],
@@ -157,6 +205,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=32, help="Concurrent evaluation threads")
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--max-per-ds", type=int, default=None, help="Optional cap per dataset")
+    parser.add_argument("--resume", action="store_true", help="Reuse completed per-dataset JSONL files")
     parser.add_argument("--output-dir", required=True, help="Output directory for reports/logs")
     args = parser.parse_args()
 
@@ -192,13 +241,25 @@ def main() -> None:
 
     try:
         for ds_name in ds_names:
-            print(f"=== Evaluating {ds_name} ({len(grouped[ds_name])} samples, workers={args.workers}) ===", flush=True)
+            out_jsonl = out_dir / f"{ds_name}_trajectories.jsonl"
+            expected_n = len(grouped[ds_name])
+            if args.resume and out_jsonl.exists():
+                cached_rep = _report_from_cached_jsonl(ds_name, out_jsonl)
+                if cached_rep.num_samples == expected_n:
+                    print(
+                        f"=== Skipping {ds_name} (resumed {expected_n} cached samples: "
+                        f"EM={cached_rep.em:.3f}, F1={cached_rep.f1:.3f}, GroundedEM={cached_rep.grounded_em:.3f}) ===",
+                        flush=True,
+                    )
+                    reports.append(cached_rep)
+                    continue
+            print(f"=== Evaluating {ds_name} ({expected_n} samples, workers={args.workers}) ===", flush=True)
             rep = evaluate_dataset_concurrent(
                 dataset_name=ds_name,
                 samples=grouped[ds_name],
                 agent=agent,
                 workers=args.workers,
-                output_jsonl=out_dir / f"{ds_name}_trajectories.jsonl",
+                output_jsonl=out_jsonl,
             )
             reports.append(rep)
 

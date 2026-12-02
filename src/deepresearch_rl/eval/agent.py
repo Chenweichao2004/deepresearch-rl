@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -81,27 +82,50 @@ class OpenAICompatibleBackend(BaseAgentBackend):
         messages: list[dict[str, str]],
         context: dict[str, Any] | None = None,
     ) -> str:
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "stop": ["</tool_call>", "</search>", "</browse>", "</answer>"],
-        }
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        def _call(msgs: list[dict[str, str]], max_toks: int) -> dict[str, Any]:
+            payload = {
+                "model": self.model,
+                "messages": msgs,
+                "temperature": self.temperature,
+                "max_tokens": max_toks,
+                "stop": ["</tool_call>", "</search>", "</browse>", "</answer>"],
+            }
+            req = urllib.request.Request(
+                f"{self.base_url}/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            data = _call(messages, self.max_tokens)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                # Context length overflow on long multi-turn trajectories:
+                # retry once with truncated observation messages and compact max_tokens
+                trimmed = [
+                    {
+                        "role": m["role"],
+                        "content": m["content"][:900] + "\n...[truncated]"
+                        if len(m["content"]) > 1000 and idx >= 2
+                        else m["content"],
+                    }
+                    for idx, m in enumerate(messages)
+                ]
+                try:
+                    data = _call(trimmed, min(256, self.max_tokens))
+                except Exception:  # noqa: BLE001
+                    return "<think>Context limit reached; unable to continue.</think>\n<answer></answer>"
+            else:
+                raise
+
         choice = data["choices"][0]
-        content = choice["message"]["content"]
-        # Re-attach closing tag if vLLM stopped on it
+        content = choice["message"]["content"] or ""
         stop_reason = choice.get("stop_reason")
         if isinstance(stop_reason, str) and stop_reason.startswith("</") and not content.endswith(stop_reason):
             content = content + stop_reason
