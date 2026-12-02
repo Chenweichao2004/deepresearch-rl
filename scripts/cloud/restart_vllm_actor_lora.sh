@@ -20,7 +20,7 @@ nohup vllm serve /data/models/Qwen3-4B \
     > /data/logs/vllm_actor_lora.log 2>&1 &
 
 for i in $(seq 1 60); do
-    if curl -sf http://127.0.0.1:8000/v1/models >/dev/null; then
+    if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=2)" 2>/dev/null; then
         echo "✅ GPU 0 vLLM (LoRA hot-swap enabled) ready on port 8000!"
         exit 0
     fi

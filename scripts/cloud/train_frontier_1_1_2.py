@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import json
 import os
 import queue
@@ -27,6 +28,7 @@ import random
 import shutil
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -434,7 +436,19 @@ class AsyncRolloutProducer:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            batch = self._next_batch()
+            try:
+                t0 = time.perf_counter()
+                batch = self._next_batch()
+                dt = time.perf_counter() - t0
+                print(
+                    f"  [AsyncRollout] generated {len(batch)} trajectories "
+                    f"(mean_rew={np.mean([t.reward for t in batch]):.3f}, {dt:.1f}s)",
+                    flush=True,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                traceback.print_exc()
+                self.queue.put(exc)  # type: ignore[arg-type]
+                return
             while not self._stop.is_set():
                 try:
                     self.queue.put(batch, timeout=1.0)
@@ -528,7 +542,7 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size > 1:
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=30))
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
     is_main = local_rank == 0
@@ -638,9 +652,12 @@ def main() -> None:
             step_payload: list[Any] = [None]
             if is_main:
                 assert producer is not None
-                raw_batch = (
+                raw_or_exc = (
                     producer.queue.get() if args.async_prefetch > 0 else producer._next_batch()
                 )
+                if isinstance(raw_or_exc, BaseException):
+                    raise RuntimeError(f"AsyncRolloutProducer failed: {raw_or_exc}") from raw_or_exc
+                raw_batch = raw_or_exc
                 rewards = np.array([t.reward for t in raw_batch], dtype=np.float64)
                 resp_lens = np.array([len(t.token_ids) - t.prompt_len for t in raw_batch], dtype=np.float64)
                 group_ids = np.array([t.group_id for t in raw_batch], dtype=np.int64)
