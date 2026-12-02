@@ -574,7 +574,7 @@ def main() -> None:
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
     ).to(device)
-    base_model.gradient_checkpointing_enable()
+    base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     base_model.enable_input_require_grads()
 
     lora_cfg = LoraConfig(
@@ -750,6 +750,11 @@ def main() -> None:
                     packed_per_rank.append(r_list)
                 step_payload[0] = (packed_per_rank, step_stats)
 
+            if is_main:
+                print(
+                    f"  [Step {step}] broadcasting {step_stats['batch_kept']} kept trajectories to {world_size} GPUs...",
+                    flush=True,
+                )
             if world_size > 1:
                 dist.broadcast_object_list(step_payload, src=0)
             packed_per_rank, step_stats = step_payload[0]
@@ -760,14 +765,17 @@ def main() -> None:
                     print(f"[WARN] Step {step}: 0 valid active trajectories in batch; skipping update.", flush=True)
                 continue
 
-            # 2. Recompute exact old_log_probs on training engine (no_grad) for IcePop/TIS & OPDVR
-            model.eval()
+            # 2. Recompute exact old_log_probs using unwrapped peft_model (no DDP hooks under no_grad)
+            t_old0 = time.perf_counter()
+            peft_model.eval()
             old_lps_list: list[np.ndarray] = []
             with torch.no_grad():
                 for item in my_items:
                     ids_t = torch.tensor([item["token_ids"]], dtype=torch.long, device=device)
-                    lp = compute_token_logprobs(model, ids_t)[0].cpu().numpy()
+                    lp = compute_token_logprobs(peft_model, ids_t)[0].cpu().numpy()
                     old_lps_list.append(lp)
+            if is_main and step == 1:
+                print(f"  [Step 1] old_log_probs done in {time.perf_counter() - t_old0:.1f}s ({len(my_items)} seqs/rank)", flush=True)
 
             # Build per-rank 2D arrays for exact IcePop / TIS & OPDVR calculation
             old_2d = pad_2d([x.tolist() for x in old_lps_list], np.float64, 0.0)
@@ -868,6 +876,8 @@ def main() -> None:
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
             optimizer.step()
+            if is_main and step == 1:
+                print(f"  [Step 1] backward + optimizer.step done (grad_norm={grad_norm:.3f}); syncing LoRA to GPU 0...", flush=True)
 
             # 4. Publish updated LoRA weights to GPU 0 vLLM (~0.2s hot-swap, zero restart!)
             sync_s = 0.0
