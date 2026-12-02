@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""High-throughput concurrent Eval Harness for cloud 4xA100 vLLM evaluation.
+
+Reads our verl-formatted `val_all_4benchmarks.jsonl` directly, groups samples by
+dataset (`hotpotqa`, `musique`, `2wikimultihopqa`, `bamboogle`), runs multi-turn
+search+browse rollouts concurrently across `workers` threads against vLLM + BM25,
+and writes summary.md, summary.json, and per-dataset JSONL trajectories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from deepresearch_rl.eval.agent import (
+    DeepResearchAgent,
+    MockSearchBrowseBackend,
+    OpenAICompatibleBackend,
+)
+from deepresearch_rl.eval.datasets import QASample
+from deepresearch_rl.eval.harness import DatasetEvalReport, format_reports_markdown
+from deepresearch_rl.retrieval.client import (
+    HTTPRetrievalClient,
+    LocalRetrievalClient,
+    ResilientRetrievalClient,
+)
+from deepresearch_rl.retrieval.index import BM25DocumentStore
+from deepresearch_rl.rewards.qa_reward import compute_gca_reward
+
+OOD_DATASETS = {"2wikimultihopqa", "bamboogle"}
+
+
+def load_verl_val_grouped(
+    val_jsonl: Path,
+    max_per_ds: int | None = None,
+) -> dict[str, list[QASample]]:
+    grouped: dict[str, list[QASample]] = defaultdict(list)
+    with val_jsonl.open("r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            ds = str(row.get("data_source") or row.get("extra_info", {}).get("dataset") or "unknown")
+            if max_per_ds is not None and len(grouped[ds]) >= max_per_ds:
+                continue
+            prompt_msgs = row.get("prompt", [])
+            question = ""
+            for m in reversed(prompt_msgs):
+                if m.get("role") == "user":
+                    question = str(m.get("content", "")).strip()
+                    break
+            gt = row.get("reward_model", {}).get("ground_truth", {})
+            answers = [str(a) for a in gt.get("answers", []) if str(a).strip()]
+            extra = row.get("extra_info", {})
+            sid = str(extra.get("id") or f"{ds}_{idx}")
+            grouped[ds].append(
+                QASample(sample_id=sid, dataset=ds, question=question, answers=answers, metadata=extra)
+            )
+    return dict(grouped)
+
+
+def evaluate_dataset_concurrent(
+    dataset_name: str,
+    samples: list[QASample],
+    agent: DeepResearchAgent,
+    workers: int = 32,
+    output_jsonl: Path | None = None,
+) -> DatasetEvalReport:
+    t0 = time.perf_counter()
+    split_type = "OOD" if dataset_name in OOD_DATASETS else "ID"
+
+    def _run_one(sample: QASample) -> tuple[dict[str, Any], Any]:
+        traj = agent.run(
+            sample_id=sample.sample_id,
+            dataset=dataset_name,
+            question=sample.question,
+            ground_truths=sample.answers,
+            metadata=sample.metadata,
+        )
+        rew = compute_gca_reward(traj.full_transcript, sample.answers)
+        rec = traj.to_dict()
+        rec["reward"] = rew.to_dict()
+        return rec, rew
+
+    records: list[dict[str, Any]] = []
+    em_sum = f1_sum = cov_sum = evid_sum = grounded_sum = rew_sum = fmt_sum = 0.0
+    total_tool_calls = total_dup_calls = turns_sum = search_sum = browse_sum = 0
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = [pool.submit(_run_one, s) for s in samples]
+        done = 0
+        for fut in as_completed(futures):
+            rec, rew = fut.result()
+            records.append(rec)
+            em_sum += rew.em
+            f1_sum += rew.f1
+            cov_sum += rew.cover_em
+            evid_sum += rew.evidence_covered
+            grounded_sum += rew.grounded_em
+            total_tool_calls += rew.total_tool_calls
+            total_dup_calls += rew.duplicate_tool_calls
+            rew_sum += rew.total_reward
+            fmt_sum += 1.0 if rew.format_valid else 0.0
+            turns_sum += len(rec["turns"])
+            search_sum += int(rec["num_search_calls"])
+            browse_sum += int(rec["num_browse_calls"])
+            done += 1
+            if done % 100 == 0 or done == len(samples):
+                print(
+                    f"  [{dataset_name}] {done}/{len(samples)} | "
+                    f"EM={em_sum/done:.3f} F1={f1_sum/done:.3f} "
+                    f"GroundedEM={grounded_sum/done:.3f} ({time.perf_counter()-t0:.1f}s)",
+                    flush=True,
+                )
+
+    if output_jsonl is not None:
+        output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with output_jsonl.open("w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    n = max(1, len(samples))
+    dup_rate = float(total_dup_calls / total_tool_calls) if total_tool_calls > 0 else 0.0
+    return DatasetEvalReport(
+        dataset=dataset_name,
+        split_type=split_type,
+        num_samples=len(samples),
+        em=em_sum / n,
+        f1=f1_sum / n,
+        cover_em=cov_sum / n,
+        evidence_coverage=evid_sum / n,
+        grounded_em=grounded_sum / n,
+        duplicate_call_rate=dup_rate,
+        avg_reward=rew_sum / n,
+        format_compliance=fmt_sum / n,
+        avg_turns=turns_sum / n,
+        avg_search_calls=search_sum / n,
+        avg_browse_calls=browse_sum / n,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Concurrent cloud evaluation on verl val JSONL.")
+    parser.add_argument("--val-jsonl", required=True, help="Path to val_all_4benchmarks.jsonl")
+    parser.add_argument("--retrieval-url", default=None, help="Live BM25 HTTP server URL")
+    parser.add_argument("--index", default=None, help="Local SQLite BM25 index (fallback if no URL)")
+    parser.add_argument("--backend", choices=["openai", "mock"], default="openai")
+    parser.add_argument("--llm-base-url", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--model", default="/data/models/Qwen3-4B")
+    parser.add_argument("--workers", type=int, default=32, help="Concurrent evaluation threads")
+    parser.add_argument("--max-turns", type=int, default=6)
+    parser.add_argument("--max-per-ds", type=int, default=None, help="Optional cap per dataset")
+    parser.add_argument("--output-dir", required=True, help="Output directory for reports/logs")
+    args = parser.parse_args()
+
+    store: BM25DocumentStore | None = None
+    if args.retrieval_url:
+        inner = HTTPRetrievalClient(base_url=args.retrieval_url, timeout=15.0)
+    elif args.index:
+        store = BM25DocumentStore(db_path=args.index, cache_mb=512, mmap_mb=0, read_only=True)
+        inner = LocalRetrievalClient(store)
+    else:
+        raise ValueError("Specify either --retrieval-url or --index")
+
+    client = ResilientRetrievalClient(inner=inner, max_cache_size=16384, max_retries=3, backoff_s=0.1)
+    if args.backend == "mock":
+        backend = MockSearchBrowseBackend()
+    else:
+        backend = OpenAICompatibleBackend(
+            base_url=args.llm_base_url,
+            model=args.model,
+            temperature=0.0,
+            max_tokens=1024,
+            timeout=120.0,
+        )
+
+    agent = DeepResearchAgent(backend=backend, retrieval_client=client, max_turns=args.max_turns)
+    grouped = load_verl_val_grouped(Path(args.val_jsonl), max_per_ds=args.max_per_ds)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    order = ["hotpotqa", "musique", "2wikimultihopqa", "bamboogle"]
+    ds_names = [d for d in order if d in grouped] + [d for d in grouped if d not in order]
+    reports: list[DatasetEvalReport] = []
+
+    try:
+        for ds_name in ds_names:
+            print(f"=== Evaluating {ds_name} ({len(grouped[ds_name])} samples, workers={args.workers}) ===", flush=True)
+            rep = evaluate_dataset_concurrent(
+                dataset_name=ds_name,
+                samples=grouped[ds_name],
+                agent=agent,
+                workers=args.workers,
+                output_jsonl=out_dir / f"{ds_name}_trajectories.jsonl",
+            )
+            reports.append(rep)
+
+        md = format_reports_markdown(reports)
+        (out_dir / "summary.md").write_text(md, encoding="utf-8")
+        (out_dir / "summary.json").write_text(
+            json.dumps([r.to_dict() for r in reports], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print("\n" + md)
+        print("Retrieval client cache/retry stats:", json.dumps(client.stats(), indent=2))
+        print(f"Saved results to: {out_dir}")
+    finally:
+        client.close()
+        if store is not None:
+            store.close()
+
+
+if __name__ == "__main__":
+    main()
