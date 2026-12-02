@@ -191,7 +191,8 @@ def generate_one_trajectory(
     num_turns = 0
     num_search = 0
     num_browse = 0
-    stop_strs = ["</tool_call>", "</search>", "</browse>", "</answer>", "<|im_end|>"]
+    # OpenAI / vLLM /v1/completions caps `stop` at 4 strings (<|im_end|> is already native EOS!)
+    stop_strs = ["</tool_call>", "</search>", "</browse>", "</answer>"]
 
     for _turn in range(max_turns):
         remaining = max_seq_len - len(token_ids)
@@ -217,7 +218,12 @@ def generate_one_trajectory(
                 },
                 timeout=120.0,
             )
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            print(
+                f"  [WARN] vLLM /completions HTTP {exc.code} (len={len(token_ids)}, model={model_name}): {err_body}",
+                flush=True,
+            )
             break
 
         choice = resp["choices"][0]
@@ -565,7 +571,7 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.actor_model)
     base_model = AutoModelForCausalLM.from_pretrained(
         args.actor_model,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation="sdpa",
     ).to(device)
     base_model.gradient_checkpointing_enable()
@@ -750,6 +756,8 @@ def main() -> None:
             my_items: list[dict[str, Any]] = packed_per_rank[local_rank]
 
             if not my_items:
+                if is_main:
+                    print(f"[WARN] Step {step}: 0 valid active trajectories in batch; skipping update.", flush=True)
                 continue
 
             # 2. Recompute exact old_log_probs on training engine (no_grad) for IcePop/TIS & OPDVR
