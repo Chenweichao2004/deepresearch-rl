@@ -214,12 +214,14 @@ class DeepResearchAgent:
         max_turns: int = 6,
         default_top_k: int = 5,
         browse_chunk_chars: int = 1800,
+        final_turn_prompt: bool = True,
     ) -> None:
         self.backend = backend
         self.retrieval_client = retrieval_client
         self.max_turns = max_turns
         self.default_top_k = default_top_k
         self.browse_chunk_chars = browse_chunk_chars
+        self.final_turn_prompt = final_turn_prompt
 
     def run(
         self,
@@ -293,7 +295,14 @@ class DeepResearchAgent:
                     payload = {"error": f"Unknown tool: {tc.name}"}
 
                 obs_text = format_tool_response(tc.name, payload)
-                messages.append({"role": "user", "content": obs_text})
+                user_msg = obs_text
+                if self.final_turn_prompt and turn_idx == self.max_turns - 2:
+                    user_msg = (
+                        f"{obs_text}\n"
+                        "[Budget Notice: This is your FINAL turn. Do NOT call any more tools. "
+                        "Synthesize the evidence above and output your concise final answer inside <answer>...</answer> now.]"
+                    )
+                messages.append({"role": "user", "content": user_msg})
                 transcript_parts.append(obs_text)
                 turns.append(
                     TurnRecord(
