@@ -56,12 +56,12 @@ PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/prepare_wiki_corpus.py
     "${MAX_ARGS[@]}"
 
 echo "=== [3/3] Restarting BM25 HTTP Server on ${OUT_DB} ==="
-pkill -f "deepresearch_rl.retrieval.server" || true
+pkill -f "start_retrieval_server.py" || true
 sleep 1
-nohup env PYTHONPATH="${REPO_DIR}/src" python3 -m deepresearch_rl.retrieval.server \
-    --db "${OUT_DB}" \
+nohup env PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/start_retrieval_server.py" \
+    --index "${OUT_DB}" \
     --host 127.0.0.1 --port 8080 \
-    --cache-mb 1024 --mmap-mb 0 \
+    --cache-mb 1024 \
     > /data/logs/bm25_server.log 2>&1 &
 
 for i in $(seq 1 30); do

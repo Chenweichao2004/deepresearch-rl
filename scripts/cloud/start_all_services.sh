@@ -26,12 +26,12 @@ else
         echo "❌ BM25 DB not found at ${BM25_DB}" >&2
         exit 1
     fi
-    pkill -f "deepresearch_rl.retrieval.server" || true
+    pkill -f "start_retrieval_server.py" || true
     sleep 1
-    nohup env PYTHONPATH="${REPO_DIR}/src" python3 -m deepresearch_rl.retrieval.server \
-        --db "${BM25_DB}" \
+    nohup env PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/start_retrieval_server.py" \
+        --index "${BM25_DB}" \
         --host 127.0.0.1 --port 8080 \
-        --cache-mb 1024 --mmap-mb 0 \
+        --cache-mb 1024 \
         > /data/logs/bm25_server.log 2>&1 &
     for i in $(seq 1 30); do
         if _check_http "http://127.0.0.1:8080/health"; then
