@@ -200,7 +200,7 @@ def build_train_metrics_md(train_rows: list[dict[str, Any]], val_rows: list[dict
         lines.append("")
 
     if val_rows:
-        lines.append("### Online Mini-Validation Curve (Greedy)")
+        lines.append("### Online Mini-Validation Curve")
         lines.append("")
         lines.append("| Step | Macro EM | Macro F1 | Macro GEM | Format% | Dup% |")
         lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
@@ -287,7 +287,7 @@ def main() -> None:
     for spec in args.eval:
         if "=" not in spec:
             raise ValueError(f"--eval must be 'Label=/path/to/summary.json', got: {spec}")
-        label, path_str = spec.split("=", 1)
+        label, path_str = spec.rsplit("=", 1)
         p = Path(path_str)
         if p.is_dir():
             p = p / "summary.json"
