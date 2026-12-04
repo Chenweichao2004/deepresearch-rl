@@ -12,7 +12,8 @@ CKPT_ROOT="${CKPT_ROOT:-/data/checkpoints/diagnostics_4xa100}"
 
 mkdir -p "${OUT_ROOT}" "${CKPT_ROOT}"
 
-# Ensure GPU 0 (Qwen3-4B LoRA) + GPU 1 (14B-AWQ) + BM25 are running
+# Always ensure GPU 0 is serving base Qwen3-4B WITH LoRA hot-swap (in case a prior eval left merged_final on port 8000)
+bash "${REPO_DIR}/scripts/cloud/restart_vllm_actor_lora.sh"
 bash "${REPO_DIR}/scripts/cloud/start_all_services.sh"
 
 echo "=== [D1] Rollout-Train Correction Ablation: raw vs tis vs icepop (${D1_STEPS} steps each) ==="
