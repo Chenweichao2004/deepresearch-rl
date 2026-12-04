@@ -67,6 +67,7 @@ class OpenAICompatibleBackend(BaseAgentBackend):
         model: str = "Qwen/Qwen3-4B",
         api_key: str = "EMPTY",
         temperature: float = 0.0,
+        top_p: float = 1.0,
         max_tokens: int = 1024,
         timeout: float = 60.0,
     ) -> None:
@@ -74,6 +75,7 @@ class OpenAICompatibleBackend(BaseAgentBackend):
         self.model = model
         self.api_key = api_key
         self.temperature = temperature
+        self.top_p = top_p
         self.max_tokens = max_tokens
         self.timeout = timeout
 
@@ -83,13 +85,15 @@ class OpenAICompatibleBackend(BaseAgentBackend):
         context: dict[str, Any] | None = None,
     ) -> str:
         def _call(msgs: list[dict[str, str]], max_toks: int) -> dict[str, Any]:
-            payload = {
+            payload: dict[str, Any] = {
                 "model": self.model,
                 "messages": msgs,
                 "temperature": self.temperature,
                 "max_tokens": max_toks,
                 "stop": ["</tool_call>", "</search>", "</browse>", "</answer>"],
             }
+            if self.temperature > 0.0 and self.top_p < 1.0:
+                payload["top_p"] = self.top_p
             req = urllib.request.Request(
                 f"{self.base_url}/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),

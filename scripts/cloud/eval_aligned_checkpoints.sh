@@ -8,8 +8,10 @@
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-RUN_NAME="${RUN_NAME:-main_frontier_v2}"
+RUN_NAME="${RUN_NAME:-main_frontier_v2_1}"
 MAX_TURNS="${MAX_TURNS:-8}"
+TEMPERATURE="${TEMPERATURE:-0.6}"
+TOP_P="${TOP_P:-0.95}"
 WORKERS="${WORKERS:-32}"
 BM25_DB="${BM25_DB:-/data/indexes/wiki_bm25.db}"
 
@@ -18,10 +20,11 @@ CKPT_DIR="/data/checkpoints/${RUN_NAME}"
 MERGED_DIR="${CKPT_DIR}/merged_final"
 BEST_LORA="${CKPT_DIR}/best_lora"
 
-EVAL_INIT="/data/outputs/eval_qwen3_4b_initial_t${MAX_TURNS}"
-EVAL_FINAL="/data/outputs/eval_${RUN_NAME}_merged_final_t${MAX_TURNS}"
-EVAL_BEST="/data/outputs/eval_${RUN_NAME}_best_lora_t${MAX_TURNS}"
-REPORT_OUT="/data/outputs/${RUN_NAME}/aligned_results_report.md"
+TEMP_TAG="${TEMPERATURE//./p}"
+EVAL_INIT="/data/outputs/eval_qwen3_4b_initial_t${MAX_TURNS}_T${TEMP_TAG}"
+EVAL_FINAL="/data/outputs/eval_${RUN_NAME}_merged_final_t${MAX_TURNS}_T${TEMP_TAG}"
+EVAL_BEST="/data/outputs/eval_${RUN_NAME}_best_lora_t${MAX_TURNS}_T${TEMP_TAG}"
+REPORT_OUT="/data/outputs/${RUN_NAME}/aligned_results_T${TEMP_TAG}.md"
 
 mkdir -p /data/logs
 
@@ -64,7 +67,7 @@ nohup env CUDA_VISIBLE_DEVICES=0 vllm serve "${BASE_MODEL}" \
     > /data/logs/vllm_aligned_eval.log 2>&1 &
 _wait_vllm
 
-echo "=== Evaluating Initial Qwen/Qwen3-4B (max_turns=${MAX_TURNS}, final_turn_prompt=True) ==="
+echo "=== Evaluating Initial Qwen/Qwen3-4B (max_turns=${MAX_TURNS}, T=${TEMPERATURE}, final_turn_prompt=True) ==="
 PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
     --val-jsonl /data/datasets/processed/val_all_4benchmarks.jsonl \
     --retrieval-url http://127.0.0.1:8080 \
@@ -73,12 +76,14 @@ PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
     --model-label "Qwen3-4B (Official Instruct, Initial)" \
     --workers "${WORKERS}" \
     --max-turns "${MAX_TURNS}" \
+    --temperature "${TEMPERATURE}" \
+    --top-p "${TOP_P}" \
     --final-turn-prompt \
     --resume \
     --output-dir "${EVAL_INIT}"
 
 if [[ -d "${BEST_LORA}" ]]; then
-    echo "=== [2/3] Evaluating ${RUN_NAME} best_lora (max_turns=${MAX_TURNS}, final_turn_prompt=True) ==="
+    echo "=== [2/3] Evaluating ${RUN_NAME} best_lora (max_turns=${MAX_TURNS}, T=${TEMPERATURE}) ==="
     PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
         --val-jsonl /data/datasets/processed/val_all_4benchmarks.jsonl \
         --retrieval-url http://127.0.0.1:8080 \
@@ -88,6 +93,8 @@ if [[ -d "${BEST_LORA}" ]]; then
         --model-revision "$(basename "${BEST_LORA}")_$(stat -c %Y "${BEST_LORA}/adapter_model.safetensors" 2>/dev/null || echo 0)" \
         --workers "${WORKERS}" \
         --max-turns "${MAX_TURNS}" \
+        --temperature "${TEMPERATURE}" \
+        --top-p "${TOP_P}" \
         --final-turn-prompt \
         --resume \
         --output-dir "${EVAL_BEST}"
@@ -95,7 +102,7 @@ fi
 
 # 3. Evaluate merged_final (reuse existing if already evaluated with matching config)
 if [[ -d "${MERGED_DIR}" ]]; then
-    echo "=== [3/3] Serving & Evaluating ${RUN_NAME} merged_final ==="
+    echo "=== [3/3] Serving & Evaluating ${RUN_NAME} merged_final (T=${TEMPERATURE}) ==="
     pkill -f "vllm serve.*--port 8000" || true
     sleep 2
     nohup env CUDA_VISIBLE_DEVICES=0 vllm serve "${MERGED_DIR}" \
@@ -115,6 +122,8 @@ if [[ -d "${MERGED_DIR}" ]]; then
         --model-label "${RUN_NAME} (merged_final)" \
         --workers "${WORKERS}" \
         --max-turns "${MAX_TURNS}" \
+        --temperature "${TEMPERATURE}" \
+        --top-p "${TOP_P}" \
         --final-turn-prompt \
         --resume \
         --output-dir "${EVAL_FINAL}"

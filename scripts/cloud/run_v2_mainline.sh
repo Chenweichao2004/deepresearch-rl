@@ -9,8 +9,8 @@
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-RUN_NAME="${RUN_NAME:-main_frontier_v2}"
-TOTAL_STEPS="${TOTAL_STEPS:-250}"
+RUN_NAME="${RUN_NAME:-main_frontier_v2_1}"
+TOTAL_STEPS="${TOTAL_STEPS:-150}"
 PROMPTS_PER_STEP="${PROMPTS_PER_STEP:-12}"
 GROUP_SIZE="${GROUP_SIZE:-8}"
 ROLLOUT_WORKERS="${ROLLOUT_WORKERS:-32}"
@@ -18,11 +18,15 @@ MAX_TURNS="${MAX_TURNS:-8}"
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-6144}"
 LORA_RANK="${LORA_RANK:-64}"
 LORA_ALPHA="${LORA_ALPHA:-128}"
-LR="${LR:-2e-5}"
-MIN_LR="${MIN_LR:-2e-6}"
-WARMUP_STEPS="${WARMUP_STEPS:-15}"
-SAVE_EVERY="${SAVE_EVERY:-50}"
-EVAL_EVERY="${EVAL_EVERY:-50}"
+LR="${LR:-1e-5}"
+MIN_LR="${MIN_LR:-1e-6}"
+WARMUP_STEPS="${WARMUP_STEPS:-10}"
+KL_COEF="${KL_COEF:-0.01}"
+MAX_GRAD_SKIP="${MAX_GRAD_SKIP:-5.0}"
+OPD_CORRECTNESS_MODE="${OPD_CORRECTNESS_MODE:-em}"
+EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.6}"
+SAVE_EVERY="${SAVE_EVERY:-25}"
+EVAL_EVERY="${EVAL_EVERY:-30}"
 EVAL_SAMPLES_PER_DS="${EVAL_SAMPLES_PER_DS:-50}"
 RESUME_FROM_LORA="${RESUME_FROM_LORA:-}"
 SKIP_FINAL_EVAL="${SKIP_FINAL_EVAL:-0}"
@@ -34,10 +38,11 @@ EVAL_DIR="/data/outputs/eval_${RUN_NAME}_final"
 mkdir -p "${OUT_DIR}" "${CKPT_DIR}" /data/logs
 
 echo "=================================================================="
-echo " DeepResearch-RL V2 Mainline (${RUN_NAME})"
+echo " DeepResearch-RL V2.1 Mainline (${RUN_NAME})"
 echo " Steps=${TOTAL_STEPS} | Batch=${PROMPTS_PER_STEP}x${GROUP_SIZE} | LoRA r=${LORA_RANK}/${LORA_ALPHA}"
 echo " Turns=${MAX_TURNS} | SeqLen=${MAX_SEQ_LEN} | LR=${LR}->${MIN_LR} (warmup=${WARMUP_STEPS})"
-echo " Online Mini-Val every ${EVAL_EVERY} steps (${EVAL_SAMPLES_PER_DS}/ds)"
+echo " Ref-KL=${KL_COEF} | GradSkip=${MAX_GRAD_SKIP} | OPD=${OPD_CORRECTNESS_MODE} | EvalTemp=${EVAL_TEMPERATURE}"
+echo " Online Mini-Val every ${EVAL_EVERY} steps (${EVAL_SAMPLES_PER_DS}/ds) | Save every ${SAVE_EVERY}"
 echo "=================================================================="
 
 # 1. Ensure BM25 + GPU 0 Actor (r=64, len=8192) + GPU 1 Teacher (14B-AWQ) are healthy
@@ -59,6 +64,7 @@ torchrun --nproc_per_node=2 --master_port=29510 \
     --val-jsonl /data/datasets/processed/val_all_4benchmarks.jsonl \
     --eval-every "${EVAL_EVERY}" \
     --eval-samples-per-ds "${EVAL_SAMPLES_PER_DS}" \
+    --eval-temperature "${EVAL_TEMPERATURE}" \
     --rollout-url http://127.0.0.1:8000/v1 \
     --teacher-url http://127.0.0.1:8100/v1 \
     --retrieval-url http://127.0.0.1:8080 \
@@ -73,11 +79,14 @@ torchrun --nproc_per_node=2 --master_port=29510 \
     --lr "${LR}" \
     --min-lr "${MIN_LR}" \
     --warmup-steps "${WARMUP_STEPS}" \
+    --kl-coef "${KL_COEF}" \
+    --max-grad-skip "${MAX_GRAD_SKIP}" \
     --lora-rank "${LORA_RANK}" \
     --lora-alpha "${LORA_ALPHA}" \
     --loss-mode dapo \
     --correction-mode icepop \
     --opd-mode opdvr_gated \
+    --opd-correctness-mode "${OPD_CORRECTNESS_MODE}" \
     --reward-mode gca \
     --final-turn-prompt \
     --async-prefetch 2 \
@@ -123,6 +132,8 @@ PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
     --model-label "${RUN_NAME} (merged_final, step=${TOTAL_STEPS})" \
     --workers 32 \
     --max-turns "${MAX_TURNS}" \
+    --temperature "${EVAL_TEMPERATURE}" \
+    --top-p 0.95 \
     --final-turn-prompt \
     --resume \
     --output-dir "${EVAL_DIR}"

@@ -76,6 +76,7 @@ def build_eval_metadata(
     retrieval_url: str | None,
     index_path: str | None,
     retrieval_num_docs: int | None,
+    top_p: float = 0.95,
 ) -> dict[str, Any]:
     """Build canonical evaluation metadata + SHA-256 fingerprint for strict --resume cache binding."""
     val_resolved = str(val_jsonl.resolve()) if val_jsonl.exists() else str(val_jsonl)
@@ -94,6 +95,7 @@ def build_eval_metadata(
         "max_turns": int(max_turns),
         "final_turn_prompt": bool(final_turn_prompt),
         "temperature": float(temperature),
+        "top_p": float(top_p),
         "max_tokens": int(max_tokens),
         "system_prompt_sha256": _sha256_text(SYSTEM_PROMPT),
         "retrieval_url": retrieval_url,
@@ -301,6 +303,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=32, help="Concurrent evaluation threads")
     parser.add_argument("--max-turns", type=int, default=6)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--final-turn-prompt", action="store_true", default=True)
     parser.add_argument("--no-final-turn-prompt", dest="final_turn_prompt", action="store_false")
@@ -333,6 +336,7 @@ def main() -> None:
             base_url=args.llm_base_url,
             model=args.model,
             temperature=args.temperature,
+            top_p=args.top_p,
             max_tokens=args.max_tokens,
             timeout=120.0,
         )
@@ -358,6 +362,7 @@ def main() -> None:
         max_turns=args.max_turns,
         final_turn_prompt=args.final_turn_prompt,
         temperature=args.temperature,
+        top_p=args.top_p,
         max_tokens=args.max_tokens,
         retrieval_url=args.retrieval_url,
         index_path=args.index,

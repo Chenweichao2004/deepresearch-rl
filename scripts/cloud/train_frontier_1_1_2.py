@@ -422,14 +422,17 @@ def run_online_mini_eval(
     retrieval_client: ResilientRetrievalClient,
     max_turns: int,
     final_turn_prompt: bool,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
     workers: int = 16,
 ) -> dict[str, Any]:
-    """Run fast greedy mini-validation on GPU 0 using the active hot-swapped LoRA adapter."""
+    """Run fast online mini-validation on GPU 0 using the active hot-swapped LoRA adapter."""
     t0 = time.perf_counter()
     backend = OpenAICompatibleBackend(
         base_url=rollout_vllm_url,
         model=active_model_name,
-        temperature=0.0,
+        temperature=temperature,
+        top_p=top_p,
         max_tokens=1024,
         timeout=120.0,
     )
@@ -667,6 +670,7 @@ def main() -> None:
     parser.add_argument("--val-jsonl", default="", help="Optional val JSONL for periodic online mini-eval")
     parser.add_argument("--eval-every", type=int, default=50, help="Run mini-val every N steps (0=off)")
     parser.add_argument("--eval-samples-per-ds", type=int, default=50, help="Samples per dataset in mini-val")
+    parser.add_argument("--eval-temperature", type=float, default=0.6, help="Mini-val sampling temperature (Qwen3 recommends 0.6)")
     parser.add_argument("--rollout-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--teacher-url", default="http://127.0.0.1:8100/v1")
     parser.add_argument("--retrieval-url", default="http://127.0.0.1:8080")
@@ -681,9 +685,11 @@ def main() -> None:
     parser.add_argument("--max-seq-len", type=int, default=6144)
     parser.add_argument("--max-turn-tokens", type=int, default=768)
     parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--lr", type=float, default=2e-5)
-    parser.add_argument("--min-lr", type=float, default=2e-6)
-    parser.add_argument("--warmup-steps", type=int, default=15)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--min-lr", type=float, default=1e-6)
+    parser.add_argument("--warmup-steps", type=int, default=10)
+    parser.add_argument("--kl-coef", type=float, default=0.01, help="Zero-VRAM Reference Policy k3 KL anchor weight (0=off)")
+    parser.add_argument("--max-grad-skip", type=float, default=5.0, help="Skip optimizer step if grad_norm exceeds this (0=off)")
     parser.add_argument("--lora-rank", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--loss-mode", choices=["dapo", "gspo"], default="dapo")
@@ -966,17 +972,28 @@ def main() -> None:
                     print(f"[WARN] Step {step}: 0 valid active trajectories in batch; skipping update.", flush=True)
                 continue
 
-            # 2. Recompute exact old_log_probs using unwrapped peft_model (no DDP hooks under no_grad)
+            # 2. Recompute exact old_log_probs (and zero-VRAM frozen ref_log_probs if kl_coef > 0)
             t_old0 = time.perf_counter()
             peft_model.eval()
             old_lps_list: list[np.ndarray] = []
+            ref_lps_list: list[np.ndarray] = []
             with torch.no_grad():
                 for item in my_items:
                     ids_t = torch.tensor([item["token_ids"]], dtype=torch.long, device=device)
                     lp = compute_token_logprobs(peft_model, ids_t)[0].cpu().numpy()
                     old_lps_list.append(lp)
+                if args.kl_coef > 0.0:
+                    with peft_model.disable_adapter():
+                        for item in my_items:
+                            ids_t = torch.tensor([item["token_ids"]], dtype=torch.long, device=device)
+                            rlp = compute_token_logprobs(peft_model, ids_t)[0].cpu().numpy()
+                            ref_lps_list.append(rlp)
             if is_main and step == 1:
-                print(f"  [Step 1] old_log_probs done in {time.perf_counter() - t_old0:.1f}s ({len(my_items)} seqs/rank)", flush=True)
+                print(
+                    f"  [Step 1] old_log_probs{' + ref_log_probs' if args.kl_coef > 0 else ''} "
+                    f"done in {time.perf_counter() - t_old0:.1f}s ({len(my_items)} seqs/rank)",
+                    flush=True,
+                )
 
             # Build per-rank 2D arrays for exact IcePop / TIS & OPDVR calculation
             old_2d = pad_2d([x.tolist() for x in old_lps_list], np.float64, 0.0)
@@ -1034,6 +1051,7 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             total_active_local = max(1.0, float(np.sum(mask_2d > 0.0)))
             step_loss_val = 0.0
+            step_kl_ref_val = 0.0
 
             for idx_item, item in enumerate(my_items):
                 L = len(item["token_ids"])
@@ -1060,7 +1078,7 @@ def main() -> None:
                         clipped_r = torch.clamp(seq_r, 1.0 - 3e-4, 1.0 + 4e-4)
                         seq_loss = -torch.minimum(seq_r * seq_adv, clipped_r * seq_adv)
                         seq_w = float(tis_out.weights[idx_item]) if tis_out.weights.ndim == 1 else 1.0
-                        loss_i = (seq_loss * seq_w) / len(my_items)
+                        pg_loss_i = (seq_loss * seq_w) / len(my_items)
                     else:
                         # DAPO Clip-Higher (0.2 / 0.28) + Token-Mean + IcePop/TIS token weights
                         log_r = torch.where(active_t, new_lp_t - old_lp_t, torch.zeros_like(new_lp_t))
@@ -1070,36 +1088,62 @@ def main() -> None:
                         surr = -torch.minimum(ratio * adv_t, clipped_r * adv_t)
                         w_t = torch.tensor(tis_out.weights[idx_item, :L], dtype=torch.float32, device=device)
                         tok_loss = torch.where(active_t, surr * w_t, torch.zeros_like(surr))
-                        loss_i = tok_loss.sum() / total_active_local
+                        pg_loss_i = tok_loss.sum() / total_active_local
+
+                    if args.kl_coef > 0.0 and ref_lps_list:
+                        ref_lp_t = torch.tensor(ref_lps_list[idx_item], dtype=torch.float32, device=device)
+                        # Schulman k3 unbiased non-negative KL(pi_theta || pi_ref) strictly on obs_mask == 1
+                        kl_diff = torch.clamp(ref_lp_t - new_lp_t, -20.0, 20.0)
+                        k3_kl = torch.exp(kl_diff) - kl_diff - 1.0
+                        kl_loss_i = torch.where(active_t, k3_kl, torch.zeros_like(k3_kl)).sum() / total_active_local
+                        loss_i = pg_loss_i + args.kl_coef * kl_loss_i
+                        step_kl_ref_val += float(kl_loss_i.detach().item())
+                    else:
+                        loss_i = pg_loss_i
 
                     loss_i.backward()
                     step_loss_val += float(loss_i.detach().item())
 
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
             current_lr = float(optimizer.param_groups[0]["lr"])
-            optimizer.step()
-            scheduler.step()
+            skip_update = args.max_grad_skip > 0.0 and (
+                (not math.isfinite(grad_norm)) or (grad_norm > args.max_grad_skip)
+            )
+            if skip_update:
+                optimizer.zero_grad(set_to_none=True)
+                if is_main:
+                    print(
+                        f"  [WARN] Step {step}: grad_norm={grad_norm:.3f} exceeded max_grad_skip={args.max_grad_skip}; "
+                        "skipping optimizer.step() to prevent collapse!",
+                        flush=True,
+                    )
+            else:
+                optimizer.step()
+                scheduler.step()
             if is_main and step == 1:
                 print(
-                    f"  [Step 1] backward + optimizer.step done (grad_norm={grad_norm:.3f}, lr={current_lr:.2e}); "
+                    f"  [Step 1] backward + optimizer.step done (grad_norm={grad_norm:.3f}, kl_ref={step_kl_ref_val:.4f}, lr={current_lr:.2e}); "
                     "syncing LoRA to GPU 0...",
                     flush=True,
                 )
 
-            # 4. Publish updated LoRA weights to GPU 0 vLLM (~0.2s hot-swap, zero restart!)
+            # 4. Publish updated LoRA weights to GPU 0 vLLM (~0.4s hot-swap, zero restart!)
             sync_s = 0.0
             if is_main:
                 assert policy_state is not None
-                lora_shm = f"/dev/shm/{policy_state._run_tag}_v{step}"
-                peft_model.save_pretrained(lora_shm)
-                sync_s = policy_state.publish_lora(step, lora_shm)
+                if not skip_update:
+                    lora_shm = f"/dev/shm/{policy_state._run_tag}_v{step}"
+                    peft_model.save_pretrained(lora_shm)
+                    sync_s = policy_state.publish_lora(step, lora_shm)
 
                 wall_s = time.perf_counter() - t_step0
                 tok_per_s = step_stats["total_tokens"] / max(wall_s, 1e-6)
                 record = {
                     **step_stats,
                     "loss": step_loss_val,
+                    "kl_ref": step_kl_ref_val,
                     "grad_norm": grad_norm,
+                    "step_skipped_grad": bool(skip_update),
                     "lr": current_lr,
                     "tis/kl_rollout_to_train": tis_out.kl_rollout_to_train,
                     "tis/mean_abs_logp_diff": tis_out.mean_abs_logp_diff,
@@ -1125,8 +1169,8 @@ def main() -> None:
                     f"GEM={record['grounded_em']:.3f} Evid={record['evid_cov']:.3f} "
                     f"Fmt={record['format_rate']*100:.0f}% Dup={record['dup_call_rate']*100:.1f}% "
                     f"S/B={record['avg_search']:.2f}/{record['avg_browse']:.2f} | "
-                    f"ESS={tis_out.ess_ratio:.3f} Mask={tis_out.clip_fraction:.3f} "
-                    f"TIM_L1={tis_out.mean_abs_logp_diff:.3f} Grad={grad_norm:.2f} LR={current_lr:.1e} | "
+                    f"ESS={tis_out.ess_ratio:.3f} TIM_L1={tis_out.mean_abs_logp_diff:.3f} "
+                    f"KL={step_kl_ref_val:.3f} Grad={grad_norm:.2f} LR={current_lr:.1e} | "
                     f"OPD_gate={opd_gate_zero:.2f} Imb={step_stats['imb_before']*100:.1f}%->{step_stats['imb_after']*100:.1f}% "
                     f"Sync={sync_s:.2f}s {tok_per_s:.0f}tok/s ({wall_s:.1f}s)",
                     flush=True,
@@ -1151,6 +1195,8 @@ def main() -> None:
                         retrieval_client=retrieval_client,
                         max_turns=args.max_turns,
                         final_turn_prompt=args.final_turn_prompt,
+                        temperature=args.eval_temperature,
+                        top_p=0.95,
                         workers=16,
                     )
                     val_res["step"] = step
