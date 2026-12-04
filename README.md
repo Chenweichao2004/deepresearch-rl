@@ -1,4 +1,4 @@
-# DeepResearch RL (Agentic Post-Training on `verl`)
+# DeepResearch RL (Agentic Post-Training Framework)
 
 > **AI / 协作者快速接管入口**：本文档完整记录了本项目的技术路线、硬件约束、数据结构、云端目录约定、已完成进度与下一步执行清单。换新对话时，直接阅读本 README 即可 100% 接管上下文，无需重复沟通背景。
 
@@ -6,29 +6,29 @@
 
 ## 1. 项目定位与核心目标
 
-本项目是面向复杂多跳检索问答（Multi-Hop DeepResearch）的 **Agentic RL 后训练工程框架**，基于 `verl` 训练 `Qwen3-4B` 掌握自主拆解问题、多轮调用 `search`（粗检摘要）+ `browse`（分页/关键词聚焦精读）双工具并综合证据作答的能力。
+本项目是面向复杂多跳检索问答（Multi-Hop DeepResearch）的 **Agentic RL 后训练工程框架**，从官方 **`Qwen/Qwen3-4B`**（指令/思考权重，非 `Qwen3-4B-Base` 预训练底座）出发，训练模型掌握自主拆解问题、多轮调用 `search`（粗检摘要）+ `browse`（分页/关键词聚焦精读）双工具并综合证据作答的能力。
 
 * **远端代码仓库**：`git@github.com:Chenweichao2004/deepresearch-rl.git`（分支 `main`）
-* **本机开发环境**：macOS + Python 3.12（零 GPU / 零 API 成本跑通全部 35 项单测、本地 BM25 检索服务、Eval Harness 与 D1/D2 数值干跑）
+* **本机开发环境**：macOS + Python 3.12（零 GPU / 零 API 成本跑通全部单测、本地 BM25 检索服务、Eval Harness 与 D1/D2 数值干跑）
 * **云端目标硬件**：**4×NVIDIA A100-SXM4-40GB（160GB VRAM）** + **64GB/96GB 主机内存** + **250GB 持久化数据盘（挂载于 `/data`）**
 
 ---
 
-## 2. 2026 最前沿单主线技术栈（`1+1+2` 架构）
+## 2. 2026 最前沿单主线技术栈（`1+1+2` 异步架构）
 
-为最大化个人租卡性价比，本项目采用 **1 条全栈 2026 最前沿主线训练（直接对标官方 `Qwen3-4B Base`）+ 2 项总耗时 < 30 分钟的极低成本工程短测**（详见 [docs/experiment_matrix.md](docs/experiment_matrix.md)）：
+为最大化个人 4×A100-40GB / 64GB RAM 性价比，本项目保持 **数据契约与插件接口 100% 兼容 `verl`**，执行层采用自研全白盒轻量 **`1+1+2` 异步引擎**（[scripts/cloud/train_frontier_1_1_2.py](scripts/cloud/train_frontier_1_1_2.py)），直接对标同配置初始 `Qwen/Qwen3-4B`；如需验证参数容量上限，可在同一 `verl` 后端下再做 `LoRA vs FSDP2 全参` 的同 GPU 小时公平对照（详见 [docs/experiment_matrix.md](docs/experiment_matrix.md)）：
 
 ### 2.1 `1+1+2` 4×A100-40GB 流水线编排
 
 ```text
-GPU 0 (40GB) ──▶ Qwen3-4B Async Partial Rollout (vLLM/SGLang，~8GB权重 + ~26GB KV Cache)
+GPU 0 (40GB) ──▶ Qwen/Qwen3-4B vLLM Async Partial Rollout（支持 Runtime LoRA Hot-Swap，~0.5s 零重启切权重）
                      │  (trajectories + obs_mask + rollout_logprobs + policy_versions)
                      ▼
-GPU 1 (40GB) ──▶ Qwen3-14B-AWQ Frozen OPDVR Teacher (A100 原生 Marlin ~10GB，单次 prefill 算 logprobs)
+GPU 1 (40GB) ──▶ Qwen3-14B-AWQ Frozen OPDVR Teacher (A100 原生 awq_marlin ~10GB，单次 prefill 算 logprobs)
                      │  (teacher_logprobs，严格按 obs_mask 屏蔽检索观测 token)
                      ▼
-GPU 2–3 (80GB) ─▶ Qwen3-4B FSDP2 全参 Trainer (每卡 ~16GB，关闭 CPU offload，开启动态 sequence balancing)
-                     │  (NCCL GPU-to-GPU 热同步权重 -> GPU 0)
+GPU 2–3 (80GB) ─▶ 2×A100 PyTorch DDP BF16 + 全 7 层 LoRA (r=64, 1.32 亿参数，0 CPU offload，Snake 动态序列均衡)
+                     │  (写内存盘 /dev/shm -> HTTP 动态热加载 LoRA 到 GPU 0)
                      └─────────────────────────────────────────────────────────▲
 ```
 
@@ -120,9 +120,9 @@ make day2-all    # 一键跑完数据准备演习 + Pre-Flight 体检 + 8 线程
 
 ### 已完成 ✅
 1. **端到端云端基础设施就绪**：250GB `/data` 数据盘持久化存放 `Qwen3-4B`、`Qwen3-14B-AWQ`、4 榜单 Parquet（12,001 train / 1,377 val）、137,432 篇 SQLite FTS5 BM25 索引（`491 MB` RSS，`Search P50=33.8ms`，`Browse P50=0.05ms`）。
-2. **4×A100 V1（80 steps / ~1 小时）实测对比 `Qwen3-4B Base`（1,377 题 4 榜单）**：
+2. **4×A100 V1（80 steps / ~1 小时）实测对比初始 `Qwen/Qwen3-4B`（1,377 题 4 榜单，注：初始权重为官方 Instruct/Thinking 版 `Qwen/Qwen3-4B`，非 `Qwen3-4B-Base`）**：
 
-| Dataset | Split | Base EM / GEM | V1 (80 steps) EM / GEM | V1 暴露问题（V2 针对性修复） |
+| Dataset | Split | Initial `Qwen3-4B` (t=6)<br>EM / GEM | V1 (step80, t=6)<br>EM / GEM | V1 暴露问题（V2 针对性修复） |
 | :--- | :---: | :---: | :---: | :--- |
 | HotpotQA (500) | ID | 0.194 / 0.176 | **0.332** / **0.302** (+13.8pp) | Format 99.4%→81.6%，Dup 7.0% |
 | MuSiQue (252) | ID | 0.079 / 0.060 | **0.139** / **0.131** (2.2×) | Format 98.8%→62.7%，Dup 16.7% |

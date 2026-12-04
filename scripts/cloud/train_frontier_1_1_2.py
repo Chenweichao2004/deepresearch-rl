@@ -45,6 +45,10 @@ import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from deepresearch_rl.algorithms.batch_filter import (
+    compute_opdvr_correctness_mask,
+    select_kept_indices,
+)
 from deepresearch_rl.algorithms.grpo_dapo_gspo import (
     apply_overlong_penalty,
     compute_group_advantages,
@@ -622,7 +626,10 @@ def compute_token_logprobs(model: Any, input_ids: torch.Tensor) -> torch.Tensor:
 def snake_balance_indices(lengths: list[int], world_size: int) -> tuple[list[list[int]], float, float]:
     """Dynamic sequence balancing across ranks; returns per-rank indices and imbalance before/after."""
     n = len(lengths)
-    if world_size <= 1 or n == 0:
+    ws = max(1, world_size)
+    if n == 0:
+        return [[] for _ in range(ws)], 0.0, 0.0
+    if ws <= 1:
         return [list(range(n))], 0.0, 0.0
 
     # Naive contiguous split imbalance
@@ -685,6 +692,12 @@ def main() -> None:
     parser.add_argument("--tis-cap", type=float, default=2.0)
     parser.add_argument("--max-staleness", type=int, default=2)
     parser.add_argument("--opd-mode", choices=["opdvr_gated", "advantage_shaping", "off"], default="opdvr_gated")
+    parser.add_argument(
+        "--opd-correctness-mode",
+        choices=["em", "em_or_f1_0.5"],
+        default="em",
+        help="Strict verifiable correctness rule for OPDVR ReLU gating (default: em >= 1.0)",
+    )
     parser.add_argument("--opd-weight-init", type=float, default=0.25)
     parser.add_argument("--opd-weight-final", type=float, default=0.05)
     parser.add_argument("--reward-mode", choices=["gca", "qa"], default="gca")
@@ -876,20 +889,20 @@ def main() -> None:
                     ds_stats = {"kept_group_frac": 1.0}
 
                 has_active = np.array([sum(t.obs_mask) > 0 for t in raw_batch], dtype=bool)
-                keep_mask = stale_rep.keep_mask & ds_keep & has_active
-                kept_indices = [i for i, k in enumerate(keep_mask) if k]
-
-                # Fallback if dynamic sampling dropped everything (e.g., all-0 step): keep non-stale active
-                if len(kept_indices) < world_size:
-                    kept_indices = [i for i in range(len(raw_batch)) if has_active[i]]
-
-                # Ensure exact multiple of world_size for deadlock-free DDP microbatch loop
-                usable_n = (len(kept_indices) // world_size) * world_size
-                kept_indices = kept_indices[:usable_n]
+                kept_indices, ds_fallback_used = select_kept_indices(
+                    stale_keep=stale_rep.keep_mask,
+                    ds_keep=ds_keep,
+                    has_active=has_active,
+                    world_size=world_size,
+                )
 
                 kept_trajs = [raw_batch[i] for i in kept_indices]
                 kept_adv = seq_adv[kept_indices]
-                kept_correct = np.array([raw_batch[i].em >= 1.0 or raw_batch[i].reward > float(np.mean(rewards)) for i in kept_indices], dtype=bool)
+                kept_correct = compute_opdvr_correctness_mask(
+                    ems=np.array([raw_batch[i].em for i in kept_indices], dtype=np.float64),
+                    f1s=np.array([raw_batch[i].f1 for i in kept_indices], dtype=np.float64),
+                    mode=args.opd_correctness_mode,
+                )
 
                 lengths = [len(t.token_ids) for t in kept_trajs]
                 buckets, imb_before, imb_after = snake_balance_indices(lengths, world_size)
@@ -898,6 +911,8 @@ def main() -> None:
                     "step": step,
                     "batch_raw": len(raw_batch),
                     "batch_kept": len(kept_trajs),
+                    "ds_fallback_used": bool(ds_fallback_used),
+                    "opd_correct_frac": float(np.mean(kept_correct)) if len(kept_correct) > 0 else 0.0,
                     "reward_mean": float(np.mean(rewards)),
                     "em_mean": float(np.mean([t.em for t in raw_batch])),
                     "f1_mean": float(np.mean([t.f1 for t in raw_batch])),

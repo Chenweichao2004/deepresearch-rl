@@ -38,10 +38,35 @@ def _macro(rows: list[dict[str, Any]], key: str) -> float:
     return float(np.mean([float(r.get(key, 0.0)) for r in rows])) if rows else 0.0
 
 
-def build_eval_comparison_md(named_evals: list[tuple[str, list[dict[str, Any]]]]) -> str:
+def build_eval_comparison_md(
+    named_evals: list[tuple[str, list[dict[str, Any]], Path]],
+) -> str:
     if not named_evals:
         return ""
     lines = ["## 1. Benchmark Evaluation Comparison (4 Benchmarks: ID + OOD)", ""]
+
+    # Provenance table from eval_meta.json (if available)
+    meta_rows: list[tuple[str, dict[str, Any]]] = []
+    for label, _, eval_dir in named_evals:
+        mp = eval_dir / "eval_meta.json"
+        if mp.exists():
+            try:
+                meta_rows.append((label, json.loads(mp.read_text(encoding="utf-8"))))
+            except (OSError, json.JSONDecodeError):
+                pass
+    if meta_rows:
+        lines.append("### Evaluation Provenance (Config Alignment Check)")
+        lines.append("")
+        lines.append("| Label | Model / Checkpoint | Revision | Turns | Final-Turn Prompt | Index Docs | Fingerprint |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        for label, m in meta_rows:
+            lines.append(
+                f"| {label} | `{m.get('model_label') or m.get('model', '-')}` | "
+                f"`{str(m.get('model_revision', '-'))[:12]}` | {m.get('max_turns', '-')} | "
+                f"{m.get('final_turn_prompt', '-')} | {m.get('retrieval_num_docs', '-')} | "
+                f"`{str(m.get('config_fingerprint', '-'))[:10]}` |"
+            )
+        lines.append("")
 
     # Macro summary table
     lines.append("### Macro Average Across All 4 Benchmarks (1,377 Questions)")
@@ -51,7 +76,7 @@ def build_eval_comparison_md(named_evals: list[tuple[str, list[dict[str, Any]]]]
 
     base_em = _macro(named_evals[0][1], "em")
     base_gem = _macro(named_evals[0][1], "grounded_em")
-    for idx, (label, rows) in enumerate(named_evals):
+    for idx, (label, rows, _) in enumerate(named_evals):
         em = _macro(rows, "em")
         f1 = _macro(rows, "f1")
         evid = _macro(rows, "evidence_coverage")
@@ -69,7 +94,7 @@ def build_eval_comparison_md(named_evals: list[tuple[str, list[dict[str, Any]]]]
     # Per-dataset breakdown table
     ds_order = ["hotpotqa", "musique", "2wikimultihopqa", "bamboogle"]
     seen_ds = []
-    for _, rows in named_evals:
+    for _, rows, _ in named_evals:
         for r in rows:
             if r["dataset"] not in seen_ds:
                 seen_ds.append(r["dataset"])
@@ -80,7 +105,7 @@ def build_eval_comparison_md(named_evals: list[tuple[str, list[dict[str, Any]]]]
     lines.append("| Dataset | Split | Model | EM | F1 | Evid Cov | Grounded EM | Dup Call% | Format% | S / B |")
     lines.append("| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for ds in datasets:
-        for label, rows in named_evals:
+        for label, rows, _ in named_evals:
             match = next((r for r in rows if r["dataset"] == ds), None)
             if match is None:
                 continue
@@ -92,6 +117,49 @@ def build_eval_comparison_md(named_evals: list[tuple[str, list[dict[str, Any]]]]
                 f"{match.get('avg_search_calls', 0.0):.2f} / {match.get('avg_browse_calls', 0.0):.2f} |"
             )
     lines.append("")
+
+    # 2x2 Retrieval vs Synthesis Bottleneck Breakdown (computed from per-dataset trajectory JSONLs)
+    diag_rows: list[str] = []
+    for ds in datasets:
+        for label, _, eval_dir in named_evals:
+            traj_p = eval_dir / f"{ds}_trajectories.jsonl"
+            trajs = _read_jsonl(traj_p)
+            if not trajs:
+                continue
+            n = len(trajs)
+            evid_pos = [t for t in trajs if float(t.get("reward", {}).get("evidence_covered", 0.0)) >= 1.0]
+            evid_neg = [t for t in trajs if float(t.get("reward", {}).get("evidence_covered", 0.0)) < 1.0]
+            em_given_evid = (
+                float(np.mean([float(t["reward"]["em"]) for t in evid_pos])) if evid_pos else 0.0
+            )
+            em_given_no_evid = (
+                float(np.mean([float(t["reward"]["em"]) for t in evid_neg])) if evid_neg else 0.0
+            )
+            retrieved_but_missed = sum(
+                1 for t in evid_pos if float(t.get("reward", {}).get("em", 0.0)) < 1.0
+            ) / n
+            no_answer_rate = sum(
+                1 for t in trajs if not t.get("reward", {}).get("format_valid", False)
+            ) / n
+            diag_rows.append(
+                f"| {ds} | {label} | {len(evid_pos) / n * 100:.1f}% | "
+                f"**{em_given_evid * 100:.1f}%** ({len(evid_pos)}) | "
+                f"{em_given_no_evid * 100:.1f}% ({len(evid_neg)}) | "
+                f"{retrieved_but_missed * 100:.1f}% | {no_answer_rate * 100:.1f}% |"
+            )
+    if diag_rows:
+        lines.append("### 2×2 Bottleneck Breakdown: Retrieval vs. Reading/Synthesis")
+        lines.append("")
+        lines.append(
+            "Separates **Retrieval Recall** (`P(Evid=1)`) from **Reading/Synthesis Accuracy** "
+            "(`P(EM=1 | Evid=1)`) and **Parametric Fallback** (`P(EM=1 | Evid=0)`):"
+        )
+        lines.append("")
+        lines.append("| Dataset | Model | P(Evid=1) | P(EM=1 \\| Evid=1) | P(EM=1 \\| Evid=0) | Evid=1 & EM=0 | NoAnswer% |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        lines.extend(diag_rows)
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -215,14 +283,16 @@ def main() -> None:
     parser.add_argument("--output", default="", help="Optional Markdown output file path")
     args = parser.parse_args()
 
-    named_evals: list[tuple[str, list[dict[str, Any]]]] = []
+    named_evals: list[tuple[str, list[dict[str, Any]], Path]] = []
     for spec in args.eval:
         if "=" not in spec:
             raise ValueError(f"--eval must be 'Label=/path/to/summary.json', got: {spec}")
         label, path_str = spec.split("=", 1)
         p = Path(path_str)
+        if p.is_dir():
+            p = p / "summary.json"
         if p.exists():
-            named_evals.append((label.strip(), json.loads(p.read_text(encoding="utf-8"))))
+            named_evals.append((label.strip(), json.loads(p.read_text(encoding="utf-8")), p.parent))
 
     train_rows = _read_jsonl(Path(args.train_metrics)) if args.train_metrics else []
     val_rows = _read_jsonl(Path(args.val_metrics)) if args.val_metrics else []

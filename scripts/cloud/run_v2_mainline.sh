@@ -120,6 +120,7 @@ PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
     --retrieval-url http://127.0.0.1:8080 \
     --llm-base-url http://127.0.0.1:8000/v1 \
     --model "${MERGED_DIR}" \
+    --model-label "${RUN_NAME} (merged_final, step=${TOTAL_STEPS})" \
     --workers 32 \
     --max-turns "${MAX_TURNS}" \
     --final-turn-prompt \
