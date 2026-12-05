@@ -116,41 +116,25 @@ make day2-all    # 一键跑完数据准备演习 + Pre-Flight 体检 + 8 线程
 
 ---
 
-## 6. 云端 4×A100 实验进展与 V2 冲榜清单
+## 6. 云端 4×A100 实验进展与新对话接管入口
 
-### 已完成 ✅
-1. **端到端云端基础设施就绪**：250GB `/data` 数据盘持久化存放 `Qwen3-4B`、`Qwen3-14B-AWQ`、4 榜单 Parquet（12,001 train / 1,377 val）、137,432 篇 SQLite FTS5 BM25 索引（`491 MB` RSS，`Search P50=33.8ms`，`Browse P50=0.05ms`）。
-2. **4×A100 V1（80 steps / ~1 小时）实测对比初始 `Qwen/Qwen3-4B`（1,377 题 4 榜单，注：初始权重为官方 Instruct/Thinking 版 `Qwen/Qwen3-4B`，非 `Qwen3-4B-Base`）**：
+> * **完整 Phase 1 实验数据与故障复盘详录**：[docs/results_report.md](docs/results_report.md)
+> * **Phase 2（`veRL` 官方源码扩展 + 同后端 FSDP2 全参对照）执行方案与接管指令**：[docs/phase2_verl_plan.md](docs/phase2_verl_plan.md)
 
-| Dataset | Split | Initial `Qwen3-4B` (t=6)<br>EM / GEM | V1 (step80, t=6)<br>EM / GEM | V1 暴露问题（V2 针对性修复） |
-| :--- | :---: | :---: | :---: | :--- |
-| HotpotQA (500) | ID | 0.194 / 0.176 | **0.332** / **0.302** (+13.8pp) | Format 99.4%→81.6%，Dup 7.0% |
-| MuSiQue (252) | ID | 0.079 / 0.060 | **0.139** / **0.131** (2.2×) | Format 98.8%→62.7%，Dup 16.7% |
-| 2WikiMultiHopQA (500) | OOD | 0.082 / 0.064 | **0.370** / **0.338** (**4.5× / 5.3×**) | Format 99.4%→72.2%，Dup 7.9% |
-| Bamboogle (125) | OOD | 0.200 / 0.088 | 0.144 / 0.080 | 137k 语料覆盖率仅 16.8% + Format 43.2% + Dup 31.5% |
-| **Macro Avg** | ALL | 0.139 / 0.097 | **0.246** / **0.213** (**+10.7pp / 2.2×**) | 仅训 80 步（仍在上升期），存在 Over-search 奖励漏洞 |
+### Phase 1 已完成 ✅（4×A100-SXM4-40GB，1,377 题 100% 同配置对齐）
+1. **端到端云端基础设施与持久化资产**：250GB `/data` 盘已保存 `Qwen/Qwen3-4B`、`Qwen/Qwen3-14B-AWQ`、4 榜单数据（12,001 train / 1,377 val）、137,432 篇 BM25 索引（`491 MB` RSS，`Search P50=33.8ms`，`Browse P50=0.05ms`）及 V1 / 旧 V2 / V2.1 全部权重与日志。
+2. **V2.1（150 步，仅 3.8 小时，`2,147 tok/s`，`Sync=0.23s`，`Imb 4.8%→0.7%`）同配置对齐结果（`max_turns=8, T=0.6, top_p=0.95, final_turn_prompt=True`）**：
 
-3. **V2 SOTA 代码升级全部就绪**：
-   * **GCA v2 防 Reward Hacking**：缺失 `<answer>` 改为严格负奖励 `-0.35`（彻底封堵超时刷分），重复调用惩罚提升 4× 至 `-0.20` 且不再截断于 0；
-   * **训练/评测末轮收口一致**：`generate_one_trajectory` 与 `DeepResearchAgent` 均支持 `final_turn_prompt=True`（倒数第 2 轮注入 `[Budget Notice]`，且严格 `obs_mask=0`）；
-   * **V2 大容量长训配置**：LoRA `r=64 / alpha=128`、`max_turns=8`、`max_seq_len=6144`、`12×8=96` 批大小、Linear Warmup + Cosine LR、每 50 步在线 Greedy Mini-Val 自动追踪 `best_lora`、`--resume-from-lora` 断点续训；
-   * **一键脚本**：[start_all_services.sh](scripts/cloud/start_all_services.sh)、[upgrade_corpus_wiki18.sh](scripts/cloud/upgrade_corpus_wiki18.sh)、[run_v2_mainline.sh](scripts/cloud/run_v2_mainline.sh)、[run_d1_d2_diagnostics.sh](scripts/cloud/run_d1_d2_diagnostics.sh)、[analyze_results.py](scripts/analyze_results.py)。
+| Dataset | Split | Initial `Qwen3-4B`<br>EM / F1 / GEM | V1 `step80`<br>*(旧配置)* | **V2.1 `best_lora` (Step 120) ⭐**<br>EM / F1 / GEM | 净涨点 & 行为演化 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| HotpotQA (500) | ID | 0.178 / 0.274 / 0.156 | 0.332 / 0.436 / 0.302 | **0.388 / 0.512 / 0.356** | **+21.0pp EM (2.2×)**，Browse 11× |
+| MuSiQue (252) | ID | 0.075 / 0.138 / 0.056 | 0.139 / 0.193 / 0.131 | **0.171 / 0.253 / 0.151** | **+9.6pp EM (2.3×)**，GEM **2.7×** |
+| 2WikiMultiHopQA (500) | **OOD** | 0.106 / 0.189 / 0.076 | 0.370 / 0.433 / 0.338 | **0.408 / 0.489 / 0.384** | **+30.2pp EM (3.85×)**，GEM **5.05×** |
+| Bamboogle (125) | **OOD** | 0.176 / 0.279 / 0.072 | 0.144 / 0.158 / 0.080 | **0.208 / 0.309 / 0.096** | **+3.2pp EM**，逆转 V1 倒退，全 4 榜正收益 |
+| **Macro Avg** | **ALL** | **0.134 / 0.220 / 0.090** | 0.246 / 0.305 / 0.213 | **0.294 / 0.391 / 0.247** | **+16.0pp EM (2.19×)**，**Format 99.8%**，**Dup 3.3%** |
 
-### 下一步待执行（4×A100 节点开机后一键运行）⏭️
-```bash
-# 1. 拉取 V2 最新代码
-cd /data/deepresearch-rl && git pull
+3. **三大真实故障闭环根治**：① V1 Over-Search / 复读 Hacking → **GCA v2 + 末轮收口**；② Greedy `T=0` 复读吸引子 → **Qwen3 `T=0.6` 采样**；③ 旧 V2 Step 65 策略崩盘（`Grad=8.05`）→ **零显存 `disable_adapter()` Reference k3 KL 锚点 + 严格 `em>=1.0` OPDVR 门控 + 非过期回退**，实现 150 步全程 `ESS=0.999`、`TIM_L1<0.02`、`Grad<0.36` 零崩盘（40/40 单元测试通过）。
 
-# 2. （可选，强烈推荐提升 Bamboogle 覆盖率）合并 wiki18_100w 到 BM25 库
-bash scripts/cloud/upgrade_corpus_wiki18.sh
-
-# 3. 3 步快速冒烟验证 V2 配置（r=64, max_seq_len=6144, final_turn_prompt, GCA v2）
-TOTAL_STEPS=3 EVAL_EVERY=0 SKIP_FINAL_EVAL=1 RUN_NAME=dryrun_v2 bash scripts/cloud/run_v2_mainline.sh
-
-# 4. 挂 tmux 跑满 V2 250 步主线训练 + 自动全量 1,377 题评测（约 7-9 小时）
-#    若已升级 wiki18，加 BM25_DB=/data/indexes/wiki_full_bm25.db
-bash scripts/cloud/run_v2_mainline.sh
-
-# 5. 跑 15-20 分钟 D1 (Raw/TIS/IcePop) + D2 (Sync/Async + Seq Balancing) 实测对照
-bash scripts/cloud/run_d1_d2_diagnostics.sh
-```
+### Phase 2 待推进（详见 [docs/phase2_verl_plan.md](docs/phase2_verl_plan.md)）⏭️
+1. **本地零成本开发（租卡前在 Mac 完成）**：实现官方 `veRL` `BaseTool` 双工具插件、多轮数据转换器、`setup_verl_env.sh` 与源码补丁脚本、同后端 `veRL` FSDP2 LoRA vs 全参对照脚本、`plot_results.py` 论文级画图脚本与单元测试；
+2. **下次租 4×A100 一条龙（~7 小时）**：`scp` 备份现有结果 → 10 分钟补跑 D2 异步加速比 → 装独立 `veRL` Python 3.11 源码环境并导出 `patches/verl_deepresearch.patch` → 5 步 FSDP2 全参冒烟 → 同后端受控对比 **`veRL` LoRA `r=64` vs `veRL` FSDP2 全参**（各 ~2.5h + 1,377 题对齐评测）。
