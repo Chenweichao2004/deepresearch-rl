@@ -104,6 +104,34 @@ def paired_bootstrap_ci(
     return float(diffs.mean()), float(lo), float(hi)
 
 
+def stratified_macro_bootstrap_ci(
+    per_ds_pairs: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    num_resamples: int = 2000,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """Stratified bootstrap 95% CI for unweighted Macro Average delta across datasets.
+
+    Resamples within each dataset independently and averages the per-dataset mean deltas on
+    every bootstrap draw so the Macro Avg point estimate and 95% CI share the exact same estimator.
+    """
+    valid = [(np.asarray(b, dtype=np.float64), np.asarray(c, dtype=np.float64)) for b, c in per_ds_pairs if len(b) > 0]
+    if not valid:
+        return 0.0, 0.0, 0.0
+    rng = np.random.default_rng(seed)
+    ds_boot_means = []
+    ds_point_deltas = []
+    for b_arr, c_arr in valid:
+        diffs = c_arr - b_arr
+        n = len(diffs)
+        idx = rng.integers(0, n, size=(num_resamples, n))
+        ds_boot_means.append(diffs[idx].mean(axis=1))
+        ds_point_deltas.append(float(diffs.mean()))
+    macro_boot = np.mean(np.stack(ds_boot_means, axis=0), axis=0)
+    lo, hi = np.percentile(macro_boot, [2.5, 97.5])
+    return float(np.mean(ds_point_deltas)), float(lo), float(hi)
+
+
 def summarize_subset(records: list[dict[str, Any]]) -> dict[str, float]:
     n = max(1, len(records))
     em = sum(float(r["reward"]["em"]) for r in records) / n
@@ -146,13 +174,31 @@ def run_paired_analysis(
     base_label: str = "Initial",
     cand_label: str = "Trained",
     sample_errors: int = 40,
+    allow_partial: bool = False,
     seed: int = 42,
 ) -> tuple[str, str, dict[str, Any]]:
     """Produce paired report Markdown, bad-case inspection Markdown, and structured JSON."""
+    base_ds_set = set(base_trajs.keys())
+    cand_ds_set = set(cand_trajs.keys())
+    if not allow_partial and base_ds_set != cand_ds_set:
+        raise ValueError(
+            f"Dataset mismatch between baseline {sorted(base_ds_set)} and candidate {sorted(cand_ds_set)} "
+            "(pass --allow-partial to evaluate intersection only)."
+        )
     order = ["hotpotqa", "musique", "2wikimultihopqa", "bamboogle"]
     common_ds = [d for d in order if d in base_trajs and d in cand_trajs] + [
         d for d in base_trajs if d in cand_trajs and d not in order
     ]
+    for ds in common_ds:
+        b_keys = set(base_trajs[ds].keys())
+        c_keys = set(cand_trajs[ds].keys())
+        if not allow_partial and b_keys != c_keys:
+            only_b = sorted(b_keys - c_keys)[:5]
+            only_c = sorted(c_keys - b_keys)[:5]
+            raise ValueError(
+                f"Sample ID mismatch in dataset '{ds}': {len(b_keys - c_keys)} missing in cand (e.g. {only_b}), "
+                f"{len(c_keys - b_keys)} missing in base (e.g. {only_c}). Pass --allow-partial to override."
+            )
 
     report_lines = [
         "# Holdout Verification & Paired Statistical Comparison",
@@ -160,6 +206,7 @@ def run_paired_analysis(
         f"- **Baseline**: `{base_label}`",
         f"- **Candidate**: `{cand_label}`",
         f"- **MiniVal Selection IDs Excluded in Holdout**: `{len(minival_ids)}` samples",
+        "- **Macro Row CI**: Stratified Macro Bootstrap (2,000 resamples within each dataset, unweighted mean across datasets)",
         "",
     ]
     json_out: dict[str, Any] = {"base_label": base_label, "cand_label": cand_label, "splits": {}}
@@ -179,8 +226,9 @@ def run_paired_analysis(
 
         split_stats: dict[str, Any] = {}
         macro_b_em, macro_c_em, macro_b_gem, macro_c_gem = [], [], [], []
-        all_b_em, all_c_em, all_b_gem, all_c_gem = [], [], [], []
-        tot_new = tot_reg = 0
+        per_ds_em_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+        per_ds_gem_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+        tot_n = tot_new = tot_reg = 0
 
         for ds in common_ds:
             sids = sorted(set(base_trajs[ds].keys()) & set(cand_trajs[ds].keys()))
@@ -207,10 +255,9 @@ def run_paired_analysis(
             macro_c_em.append(c_sum["em"])
             macro_b_gem.append(b_sum["grounded_em"])
             macro_c_gem.append(c_sum["grounded_em"])
-            all_b_em.append(b_em_arr)
-            all_c_em.append(c_em_arr)
-            all_b_gem.append(b_gem_arr)
-            all_c_gem.append(c_gem_arr)
+            per_ds_em_pairs.append((b_em_arr, c_em_arr))
+            per_ds_gem_pairs.append((b_gem_arr, c_gem_arr))
+            tot_n += len(sids)
             tot_new += newly
             tot_reg += reg
 
@@ -236,27 +283,27 @@ def run_paired_analysis(
             }
 
         if common_ds:
-            cat_b_em = np.concatenate(all_b_em)
-            cat_c_em = np.concatenate(all_c_em)
-            cat_b_gem = np.concatenate(all_b_gem)
-            cat_c_gem = np.concatenate(all_c_gem)
-            md_em, m_em_lo, m_em_hi = paired_bootstrap_ci(cat_b_em, cat_c_em, seed=seed)
-            md_gem, m_gem_lo, m_gem_hi = paired_bootstrap_ci(cat_b_gem, cat_c_gem, seed=seed + 1)
+            md_em, m_em_lo, m_em_hi = stratified_macro_bootstrap_ci(per_ds_em_pairs, seed=seed)
+            md_gem, m_gem_lo, m_gem_hi = stratified_macro_bootstrap_ci(per_ds_gem_pairs, seed=seed + 1)
             p_all = mcnemar_pvalue(tot_new, tot_reg)
             p_all_str = "<1e-4" if p_all < 1e-4 else f"{p_all:.4f}"
             report_lines.append(
-                f"| **Macro Avg** | {len(cat_b_em)} | {np.mean(macro_b_em):.3f} | **{np.mean(macro_c_em):.3f}** | "
-                f"Micro {md_em*100:+.1f}pp [{m_em_lo*100:+.1f}, {m_em_hi*100:+.1f}] | "
+                f"| **Macro Avg** | {tot_n} | {np.mean(macro_b_em):.3f} | **{np.mean(macro_c_em):.3f}** | "
+                f"**{md_em*100:+.1f}pp** [{m_em_lo*100:+.1f}, {m_em_hi*100:+.1f}] | "
                 f"{np.mean(macro_b_gem):.3f} | **{np.mean(macro_c_gem):.3f}** | "
-                f"Micro {md_gem*100:+.1f}pp [{m_gem_lo*100:+.1f}, {m_gem_hi*100:+.1f}] | "
+                f"**{md_gem*100:+.1f}pp** [{m_gem_lo*100:+.1f}, {m_gem_hi*100:+.1f}] | "
                 f"+{tot_new} / -{tot_reg} | {p_all_str} |"
             )
             split_stats["macro"] = {
-                "n": int(len(cat_b_em)),
+                "n": int(tot_n),
                 "base_macro_em": float(np.mean(macro_b_em)),
                 "cand_macro_em": float(np.mean(macro_c_em)),
+                "delta_macro_em": md_em,
+                "delta_macro_em_ci95": [m_em_lo, m_em_hi],
                 "base_macro_gem": float(np.mean(macro_b_gem)),
                 "cand_macro_gem": float(np.mean(macro_c_gem)),
+                "delta_macro_gem": md_gem,
+                "delta_macro_gem_ci95": [m_gem_lo, m_gem_hi],
                 "newly_solved": tot_new,
                 "regressed": tot_reg,
                 "mcnemar_p": p_all,
@@ -321,6 +368,7 @@ def main() -> None:
     parser.add_argument("--cand-label", default="V2.1 best_lora (Step 120)")
     parser.add_argument("--minival-per-ds", type=int, default=50, help="First N samples/ds excluded in holdout")
     parser.add_argument("--sample-errors", type=int, default=40, help="Number of failure trajectories to export")
+    parser.add_argument("--allow-partial", action="store_true", help="Allow mismatched sample IDs (evaluate intersection)")
     parser.add_argument("--output-dir", required=True, help="Directory for Markdown & JSON outputs")
     args = parser.parse_args()
 
@@ -335,6 +383,7 @@ def main() -> None:
         base_label=args.base_label,
         cand_label=args.cand_label,
         sample_errors=args.sample_errors,
+        allow_partial=args.allow_partial,
     )
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

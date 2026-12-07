@@ -13,9 +13,10 @@
 
 **Phase 2 要回答两个核心问题（同时补齐简历的 `veRL` 源码魔改与 FSDP2 全参硬实力）**：
 1. **工程目标**：基于 **`volcengine/verl` 官方源码**完成原生多轮 `search + browse` 工具插件、GCA v2 奖励与 IcePop 算子扩展，并导出可复现的源码补丁 `patches/verl_deepresearch.patch`。
-2. **核心受控实验（零混杂变量！）**：
+2. **核心受控实验（零混杂变量 + 算法边界明确声明！）**：
    * 绝不拿“自研异步 LoRA”硬比“同步 `veRL` 全参”（会混入框架、同步/异步与采样差异）；
-   * 在**同一个 `veRL` 同步多轮 FSDP2 + vLLM HybridEngine 后端**、**固定初始权重（`Qwen/Qwen3-4B`）**、**固定数据与随机种子**、**固定相同 GPU 小时预算（各 ~2.5 小时）** 下，受控对比：
+   * **明确算法组成边界**：Phase 2 在 4 卡共置 `veRL` 同步多轮 FSDP2 + vLLM HybridEngine 下运行 **`GRPO + DAPO Clip-Higher (0.2/0.28) + GCA v2 + k3 Ref-KL`**，**不含 Phase 1 `1+1+2` 异步线独有的 14B OPDVR 教师与显式 IcePop**——因此它是一组纯粹、干净的 **`veRL` 同后端 LoRA vs 全参容量对照**，绝不混称为“完整 V2.1 的等价迁移”；
+   * **同时支持「同更新步数」与「同墙钟整机时间预算」**：先跑 `MODE=dryrun`（各 5 步）实测 LoRA 与全参各自的秒/步，写入 `timing_summary.jsonl`，再用 `LORA_STEPS` / `FULL_STEPS` 精确配平相同的整机时间预算（并固定 `data.seed`）：
      * **Group A（`veRL` FSDP2 + 全 7 层 LoRA）**：`lora_rank=64, lora_alpha=128, target_modules=all-linear, lr=1e-5`
      * **Group B（`veRL` FSDP2 + 全参数训练）**：`lora_rank=0, lr=1e-6`
    * **核心检验指标**：同配置（`max_turns=8, T=0.6, top_p=0.95`）1,377 题 4 榜单上的 **ID / OOD Grounded EM**、**`P(EM=1 | Evid=1)`（阅读综合准确率）**、**格式合规率**、**每题工具调用量** 与 **显存 / 吞吐效率**。

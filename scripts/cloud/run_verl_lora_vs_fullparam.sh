@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # Controlled Same-Backend veRL FSDP2 Experiment Runner on 4xA100-SXM4-40GB (64GB Host RAM Safe):
 #   Compares ALL-LINEAR LoRA (r=64) vs Full-Parameter Training inside the EXACT SAME
-#   official veRL FSDP2 + vLLM HybridEngine multi-turn backend, fixed initial Qwen/Qwen3-4B,
-#   fixed data & seed, fixed GCA v2 reward + k3 Ref-KL, and identical GPU budget!
+#   official veRL FSDP2 + vLLM HybridEngine multi-turn backend.
+#
+#   IMPORTANT ALGORITHM SCOPE NOTE:
+#     This 4-GPU colocated veRL control study runs GRPO + DAPO Clip-Higher (0.2/0.28) +
+#     GCA v2 reward + k3 Ref-KL (low_var_kl). It does NOT run the 14B OPDVR Teacher or
+#     explicit IcePop (which are specific to our Phase 1 1+1+2 async trainer), so it is a
+#     controlled parameter-capacity comparison inside veRL rather than a V2.1 migration.
+#
+#   Supports BOTH step-matched (`TOTAL_STEPS=60`) AND wall-clock GPU-hour-matched comparisons
+#   (run `MODE=dryrun` first to measure sec/step for LoRA & Full-Param, then set `LORA_STEPS`
+#   and `FULL_STEPS` to equalize total node-hours!).
 #
 # Usage:
-#   MODE=dryrun bash scripts/cloud/run_verl_lora_vs_fullparam.sh   # 5-step FSDP2 full-param smoke & cost check
-#   MODE=lora   TOTAL_STEPS=60 bash scripts/cloud/run_verl_lora_vs_fullparam.sh
-#   MODE=full   TOTAL_STEPS=60 bash scripts/cloud/run_verl_lora_vs_fullparam.sh
-#   MODE=both   TOTAL_STEPS=60 bash scripts/cloud/run_verl_lora_vs_fullparam.sh  # Full controlled A/B + 1,377-q eval
+#   MODE=dryrun bash scripts/cloud/run_verl_lora_vs_fullparam.sh
+#   MODE=both LORA_STEPS=60 FULL_STEPS=50 bash scripts/cloud/run_verl_lora_vs_fullparam.sh
 set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -18,6 +25,9 @@ RAY_BIN="${ENV_DIR}/bin/ray"
 
 MODE="${MODE:-dryrun}"
 TOTAL_STEPS="${TOTAL_STEPS:-60}"
+LORA_STEPS="${LORA_STEPS:-${TOTAL_STEPS}}"
+FULL_STEPS="${FULL_STEPS:-${TOTAL_STEPS}}"
+DRYRUN_STEPS="${DRYRUN_STEPS:-5}"
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}"
 PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-16}"
 ROLLOUT_N="${ROLLOUT_N:-6}"
@@ -106,6 +116,7 @@ _run_one_verl_arm() {
         algorithm.use_kl_in_reward=False \
         data.train_files="${TRAIN_PARQUET}" \
         data.val_files="${VAL_PARQUET}" \
+        data.seed="${SEED}" \
         data.train_batch_size="${TRAIN_BATCH_SIZE}" \
         data.max_prompt_length="${MAX_PROMPT_LEN}" \
         data.max_response_length="${MAX_RESPONSE_LEN}" \
@@ -158,7 +169,11 @@ _run_one_verl_arm() {
     local t1
     t1=$(date +%s)
     local elapsed=$((t1 - t0))
-    echo "✅ Finished ${arm_name} (${steps} steps) in ${elapsed}s ($((elapsed / steps))s/step avg)"
+    local sec_per_step=$((elapsed / (steps > 0 ? steps : 1)))
+    echo "✅ Finished ${arm_name} (${steps} steps) in ${elapsed}s (~${sec_per_step}s/step)"
+    printf '{"arm":"%s","lora_rank":%d,"lr":"%s","steps":%d,"seed":%d,"wall_s":%d,"sec_per_step":%.2f}\n' \
+        "${arm_name}" "${lora_rank}" "${lr}" "${steps}" "${SEED}" "${elapsed}" "$(python3 -c "print(${elapsed}/max(1,${steps}))")" \
+        >> /data/outputs/verl_ctrl/timing_summary.jsonl
 
     # Snapshot memory & GPU state right after training
     free -h
@@ -181,6 +196,7 @@ _run_one_verl_arm() {
 
 _eval_exported_arm() {
     local arm_name="$1"
+    local arm_steps="$2"
     local hf_dir="/data/checkpoints/verl_ctrl/${arm_name}/hf_final"
     local eval_dir="/data/outputs/verl_ctrl/eval_${arm_name}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}"
     if [[ ! -d "${hf_dir}" ]]; then
@@ -210,7 +226,7 @@ _eval_exported_arm() {
         --retrieval-url http://127.0.0.1:8080 \
         --llm-base-url http://127.0.0.1:8000/v1 \
         --model "${hf_dir}" \
-        --model-label "veRL ${arm_name} (step=${TOTAL_STEPS})" \
+        --model-label "veRL ${arm_name} (steps=${arm_steps}, seed=${SEED})" \
         --workers "${EVAL_WORKERS}" \
         --max-turns "${MAX_ASSISTANT_TURNS}" \
         --temperature "${EVAL_TEMP}" \
@@ -222,24 +238,27 @@ _eval_exported_arm() {
 
 case "${MODE}" in
     dryrun)
-        _run_one_verl_arm "dryrun_full" 0 "${FULL_LR}" 5
+        _run_one_verl_arm "dryrun_lora" "${LORA_RANK}" "${LORA_LR}" "${DRYRUN_STEPS}"
+        _run_one_verl_arm "dryrun_full" 0 "${FULL_LR}" "${DRYRUN_STEPS}"
+        echo "=== Dryrun timing summary (use this to equalize LORA_STEPS & FULL_STEPS for same wall-clock budget) ==="
+        cat /data/outputs/verl_ctrl/timing_summary.jsonl
         ;;
     lora)
-        _run_one_verl_arm "verl_lora_r${LORA_RANK}" "${LORA_RANK}" "${LORA_LR}" "${TOTAL_STEPS}"
+        _run_one_verl_arm "verl_lora_r${LORA_RANK}" "${LORA_RANK}" "${LORA_LR}" "${LORA_STEPS}"
         ;;
     full)
-        _run_one_verl_arm "verl_fullparam" 0 "${FULL_LR}" "${TOTAL_STEPS}"
+        _run_one_verl_arm "verl_fullparam" 0 "${FULL_LR}" "${FULL_STEPS}"
         ;;
     both)
-        _run_one_verl_arm "verl_lora_r${LORA_RANK}" "${LORA_RANK}" "${LORA_LR}" "${TOTAL_STEPS}"
-        _run_one_verl_arm "verl_fullparam" 0 "${FULL_LR}" "${TOTAL_STEPS}"
-        _eval_exported_arm "verl_lora_r${LORA_RANK}"
-        _eval_exported_arm "verl_fullparam"
+        _run_one_verl_arm "verl_lora_r${LORA_RANK}" "${LORA_RANK}" "${LORA_LR}" "${LORA_STEPS}"
+        _run_one_verl_arm "verl_fullparam" 0 "${FULL_LR}" "${FULL_STEPS}"
+        _eval_exported_arm "verl_lora_r${LORA_RANK}" "${LORA_STEPS}"
+        _eval_exported_arm "verl_fullparam" "${FULL_STEPS}"
         echo "=== Generating Same-Backend veRL LoRA vs Full-Param Report ==="
         PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/analyze_results.py" \
             --eval "Qwen3-4B (Initial, t=8, T=0.6)=/data/outputs/eval_qwen3_4b_initial_t8_T0p6" \
-            --eval "veRL FSDP2 LoRA r=${LORA_RANK}=/data/outputs/verl_ctrl/eval_verl_lora_r${LORA_RANK}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
-            --eval "veRL FSDP2 Full-Param=/data/outputs/verl_ctrl/eval_verl_fullparam_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
+            --eval "veRL FSDP2 LoRA r=${LORA_RANK} (${LORA_STEPS}s)=/data/outputs/verl_ctrl/eval_verl_lora_r${LORA_RANK}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
+            --eval "veRL FSDP2 Full-Param (${FULL_STEPS}s)=/data/outputs/verl_ctrl/eval_verl_fullparam_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
             --output /data/outputs/verl_ctrl/verl_lora_vs_full_report.md
         cat /data/outputs/verl_ctrl/verl_lora_vs_full_report.md
         ;;

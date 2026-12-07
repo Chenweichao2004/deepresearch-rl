@@ -195,6 +195,23 @@ class TestVerlToolsAndHoldout(unittest.TestCase):
         self.assertEqual(holdout["regressed"], 0)
         self.assertIn("retrieved_but_wrong", bad_md)
         self.assertIn("duplicate_loop", bad_md)
+        self.assertIn("Stratified Macro Bootstrap", report_md)
+        macro_s = stats["splits"]["Strict Holdout Set (Excluding MiniVal Selection Samples)"]["macro"]
+        self.assertAlmostEqual(
+            macro_s["delta_macro_em"],
+            macro_s["cand_macro_em"] - macro_s["base_macro_em"],
+            places=6,
+        )
+
+        # Missing sample IDs MUST raise ValueError unless allow_partial=True
+        incomplete_cand = {"hotpotqa": {k: v for k, v in cand_trajs["hotpotqa"].items() if k != "hp_5"}}
+        with self.assertRaises(ValueError):
+            mod.run_paired_analysis(base_trajs, incomplete_cand, minival_ids=set())
+        # With allow_partial=True, intersection succeeds
+        _, _, partial_stats = mod.run_paired_analysis(
+            base_trajs, incomplete_cand, minival_ids=set(), allow_partial=True
+        )
+        self.assertEqual(partial_stats["splits"]["Full Eval Set (All Samples)"]["hotpotqa"]["n"], 5)
 
 
 if __name__ == "__main__":
