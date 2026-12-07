@@ -30,9 +30,11 @@ def enrich_record_for_verl_multiturn(
     extra["need_tools_kwargs"] = True
     extra["reward_mode"] = reward_mode
     extra["is_minival"] = bool(is_minival)
+    sample_id = str(extra.get("id") or out.get("id") or "")
+    dataset = str(out.get("data_source") or extra.get("dataset") or "unknown")
     extra["tools_kwargs"] = {
-        "search": {"create_kwargs": {}},
-        "browse": {"create_kwargs": {}},
+        "search": {"create_kwargs": {"sample_id": sample_id, "dataset": dataset}},
+        "browse": {"create_kwargs": {"sample_id": sample_id, "dataset": dataset}},
     }
     out["extra_info"] = extra
     return out

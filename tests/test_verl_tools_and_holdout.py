@@ -134,6 +134,13 @@ class TestVerlToolsAndHoldout(unittest.TestCase):
             self.assertTrue(out_rows[0]["extra_info"]["need_tools_kwargs"])
             self.assertIn("search", out_rows[0]["extra_info"]["tools_kwargs"])
             self.assertIn("browse", out_rows[0]["extra_info"]["tools_kwargs"])
+            # PyArrow Parquet cannot serialize empty structs; create_kwargs must have non-empty child fields.
+            self.assertTrue(out_rows[0]["extra_info"]["tools_kwargs"]["search"]["create_kwargs"])
+            self.assertTrue(out_rows[0]["extra_info"]["tools_kwargs"]["browse"]["create_kwargs"])
+            self.assertEqual(
+                out_rows[0]["extra_info"]["tools_kwargs"]["search"]["create_kwargs"]["sample_id"],
+                "hp_0",
+            )
             self.assertTrue(out_rows[0]["extra_info"]["is_minival"])
             self.assertTrue(out_rows[1]["extra_info"]["is_minival"])
             self.assertFalse(out_rows[2]["extra_info"]["is_minival"])
