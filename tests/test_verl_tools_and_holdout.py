@@ -61,7 +61,8 @@ class TestVerlToolsAndHoldout(unittest.TestCase):
                 )
                 self.assertEqual(brew1, 0.0)
                 self.assertFalse(binfo1["is_duplicate"])
-                self.assertIn("<tool_response>", bresp1.text)
+                self.assertIn("wiki_aurora_labs", bresp1.text)
+                self.assertNotIn("<tool_response>", bresp1.text)
 
                 # Duplicate browse detection
                 bresp2, _, binfo2 = await browse_tool.execute(

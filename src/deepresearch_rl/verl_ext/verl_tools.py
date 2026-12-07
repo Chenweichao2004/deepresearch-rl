@@ -48,6 +48,14 @@ except Exception:  # noqa: BLE001
                 return self.tool_schema
 
 
+def _strip_outer_tool_response_tags(text: str) -> str:
+    """Return clean inner tool text because Qwen3's Hermes chat template wraps `role=tool` in <tool_response>."""
+    s = text.strip()
+    if s.startswith("<tool_response>") and s.endswith("</tool_response>"):
+        return s[len("<tool_response>") : -len("</tool_response>")].strip()
+    return s
+
+
 def _build_client_from_config(config: dict[str, Any]) -> BaseRetrievalClient:
     injected = config.get("_client")
     if injected is not None:
@@ -118,7 +126,7 @@ class DeepResearchSearchTool(_VerlBaseTool):
                 state.duplicates += 1
 
         payload = await asyncio.to_thread(self.client.search, query=query, top_k=top_k)
-        obs_text = format_tool_response("search", payload)
+        obs_text = _strip_outer_tool_response_tags(format_tool_response("search", payload))
         if is_dup:
             obs_text = (
                 f"{obs_text}\n"
@@ -203,7 +211,7 @@ class DeepResearchBrowseTool(_VerlBaseTool):
             chunk_chars=self.default_chunk_chars,
             query=focus_str,
         )
-        obs_text = format_tool_response("browse", payload)
+        obs_text = _strip_outer_tool_response_tags(format_tool_response("browse", payload))
         if is_dup:
             obs_text = (
                 f"{obs_text}\n"

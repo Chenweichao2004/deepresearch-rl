@@ -27,14 +27,16 @@ PY="${ENV_DIR}/bin/python"
 PIP="${ENV_DIR}/bin/pip"
 
 # 2. Install uv + bounded core stack compatible with pinned veRL release
-echo "=== [2/5] Installing bounded veRL runtime dependencies ==="
+#    Install vllm first so it resolves its exact ABI-matched PyTorch build, then flash-attn for use_remove_padding.
+echo "=== [2/5] Installing bounded veRL runtime dependencies + flash-attn ==="
 "${PIP}" install -U "uv>=0.6,<1.0"
 "${ENV_DIR}/bin/uv" pip install --python "${PY}" \
-    "torch>=2.6.0,<2.9.0" "vllm>=0.8.5,<0.12.0" "transformers>=4.51.0,<4.58.0" \
+    "vllm>=0.8.5,<0.12.0" "transformers>=4.51.0,<4.58.0" \
     "peft>=0.14.0,<0.18.0" "accelerate>=1.2.0,<1.12.0" "ray[default]>=2.40.0,<2.52.0" \
     "hydra-core>=1.3.2,<1.4.0" "omegaconf>=2.3.0,<2.4.0" "datasets>=3.0.0,<4.5.0" \
     "pyarrow>=18.0.0,<22.0.0" "pandas>=2.2.0,<2.4.0" "tensordict>=0.6.0,<0.11.0" \
-    "codetiming" "wandb" "matplotlib"
+    "codetiming" "wandb" "matplotlib" "packaging" "ninja" "wheel" "setuptools"
+"${PIP}" install --no-build-isolation "flash-attn>=2.7.0,<2.9.0"
 
 # 3. Clone official verl-project/verl source at pinned tag/commit
 echo "=== [3/5] Cloning official veRL -> ${VERL_DIR} (ref=${VERL_REF}) ==="
@@ -69,6 +71,9 @@ import json
 import sys
 
 required_mods = [
+    "torch",
+    "vllm",
+    "flash_attn",
     "verl",
     "verl.trainer.main_ppo",
     "verl.tools.base_tool",
