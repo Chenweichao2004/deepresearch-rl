@@ -34,7 +34,15 @@
 
 ---
 
-## 3. 本地零成本开发清单（租卡前在 Mac 全部写完并跑绿单测）
+## 3. 本地零成本开发清单（Milestone 1 — 已全部完成并跑绿单测 ✅）
+
+> **实现状态**：以下 5 个模块均已在本地零 GPU 完成开发并通过全套单元测试（见 `tests/test_verl_tools_and_holdout.py`）：
+> - `src/deepresearch_rl/verl_ext/verl_tools.py` + `configs/verl/deepresearch_tools.yaml`（原生 `veRL` `BaseTool` 异步双工具插件）
+> - `src/deepresearch_rl/verl_ext/reward_manager.py`（新增 `compute_score_with_metrics` 字典返回）
+> - `scripts/prepare_verl_multiturn_data.py`（原生 `veRL` 多轮 Parquet/JSONL 数据转换器）
+> - `scripts/cloud/setup_verl_env.sh`（独立 Python 3.11 + 官方 `volcengine/verl` 源码环境 + 原生能力自检，不写多余补丁）
+> - `scripts/cloud/run_verl_lora_vs_fullparam.sh`（`dryrun / lora / full / both` 四模式同后端 FSDP2 受控对照）
+> - `scripts/eval_holdout_and_paired.py`（1,177 题纯净留出集 + 逐题 McNemar / Bootstrap 95% CI + 错题抽样）与 `scripts/plot_results.py`（高清论文图）。
 
 ### 模块 1：官方 `veRL` `BaseTool` 原生双工具插件
 * **新建 `src/deepresearch_rl/verl_ext/verl_tools.py`**：

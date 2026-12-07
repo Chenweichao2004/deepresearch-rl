@@ -1,0 +1,54 @@
+# Official veRL multi-turn tool registry for DeepResearch dual-tool (search + browse) RL.
+# Point veRL to this file via:
+#   actor_rollout_ref.rollout.multi_turn.tool_config_path=configs/verl/deepresearch_tools.yaml
+tools:
+  - class_name: deepresearch_rl.verl_ext.verl_tools.DeepResearchSearchTool
+    config:
+      type: native
+      retrieval_service_url: http://127.0.0.1:8080
+      default_top_k: 5
+      timeout: 15.0
+      max_cache_size: 16384
+    tool_schema:
+      type: function
+      function:
+        name: search
+        description: Search the local Wikipedia BM25 corpus for relevant passages and document IDs.
+        parameters:
+          type: object
+          properties:
+            query:
+              type: string
+              description: Focused keyword search query for one reasoning hop.
+            top_k:
+              type: integer
+              description: Number of top search results to return (1-10, default 5).
+          required:
+            - query
+
+  - class_name: deepresearch_rl.verl_ext.verl_tools.DeepResearchBrowseTool
+    config:
+      type: native
+      retrieval_service_url: http://127.0.0.1:8080
+      default_chunk_chars: 1800
+      timeout: 15.0
+      max_cache_size: 16384
+    tool_schema:
+      type: function
+      function:
+        name: browse
+        description: Read a specific document by doc_id in full pages or around a focused keyword query.
+        parameters:
+          type: object
+          properties:
+            doc_id:
+              type: string
+              description: Exact document ID returned by a previous search call.
+            page:
+              type: integer
+              description: 1-based page index to read (default 1).
+            query:
+              type: string
+              description: Optional focus keyword to center the excerpt window on.
+          required:
+            - doc_id
