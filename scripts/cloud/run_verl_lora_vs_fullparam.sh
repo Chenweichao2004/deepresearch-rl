@@ -132,6 +132,10 @@ _run_one_verl_arm() {
         actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
         actor_rollout_ref.actor.use_dynamic_bsz=True \
         actor_rollout_ref.actor.ppo_max_token_len_per_gpu=12288 \
+        actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True \
+        actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=12288 \
+        actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True \
+        actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=12288 \
         actor_rollout_ref.actor.clip_ratio_low=0.2 \
         actor_rollout_ref.actor.clip_ratio_high=0.28 \
         actor_rollout_ref.actor.use_kl_loss=True \
@@ -144,6 +148,8 @@ _run_one_verl_arm() {
         actor_rollout_ref.rollout.mode=async \
         actor_rollout_ref.rollout.load_format=safetensors \
         actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
+        actor_rollout_ref.rollout.max_model_len=8192 \
+        actor_rollout_ref.rollout.max_num_batched_tokens=8192 \
         actor_rollout_ref.rollout.gpu_memory_utilization=0.45 \
         actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
         actor_rollout_ref.rollout.temperature=0.8 \
