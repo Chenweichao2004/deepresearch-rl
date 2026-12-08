@@ -49,6 +49,9 @@ ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-2}"
 AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-2}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-2}"
 RAY_OBJECT_STORE_BYTES="${RAY_OBJECT_STORE_BYTES:-4294967296}"
+export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 EVAL_WORKERS="${EVAL_WORKERS:-32}"
 EVAL_TEMP="${EVAL_TEMP:-0.6}"
 
@@ -160,6 +163,7 @@ _run_one_verl_arm() {
         actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP_SIZE}" \
         actor_rollout_ref.rollout.max_model_len=8192 \
         +actor_rollout_ref.rollout.engine_kwargs.vllm.max_model_len=8192 \
+        +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_custom_all_reduce=True \
         actor_rollout_ref.rollout.max_num_batched_tokens=8192 \
         actor_rollout_ref.rollout.gpu_memory_utilization=0.45 \
         actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
