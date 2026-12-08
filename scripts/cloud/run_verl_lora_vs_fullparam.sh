@@ -45,10 +45,11 @@ BASE_MODEL="${BASE_MODEL:-/data/models/Qwen3-4B}"
 TRAIN_PARQUET="${TRAIN_PARQUET:-/data/datasets/verl_multiturn/train.parquet}"
 VAL_PARQUET="${VAL_PARQUET:-/data/datasets/verl_multiturn/val.parquet}"
 TOOL_CONFIG="${TOOL_CONFIG:-${REPO_DIR}/configs/verl/deepresearch_tools.yaml}"
-ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-2}"
+ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
+VLLM_GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.40}"
 AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-2}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-2}"
-RAY_OBJECT_STORE_BYTES="${RAY_OBJECT_STORE_BYTES:-4294967296}"
+RAY_OBJECT_STORE_BYTES="${RAY_OBJECT_STORE_BYTES:-2147483648}"
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
@@ -70,7 +71,7 @@ sleep 2
 if ! python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)" 2>/dev/null; then
     echo "=== Starting local BM25 retrieval service (port 8080) ==="
     nohup env PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/start_retrieval_server.py" \
-        --index "${BM25_DB}" --host 127.0.0.1 --port 8080 --cache-mb 1024 \
+        --index "${BM25_DB}" --host 127.0.0.1 --port 8080 --cache-mb 128 \
         > /data/logs/bm25_server.log 2>&1 &
     for i in $(seq 1 30); do
         if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)" 2>/dev/null; then
@@ -157,7 +158,8 @@ _run_one_verl_arm() {
         actor_rollout_ref.actor.kl_loss_type=low_var_kl \
         actor_rollout_ref.actor.fsdp_config.param_offload=False \
         actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
-        actor_rollout_ref.ref.fsdp_config.param_offload=True \
+        actor_rollout_ref.ref.fsdp_config.param_offload=False \
+        actor_rollout_ref.ref.fsdp_config.model_dtype=bf16 \
         actor_rollout_ref.rollout.name=vllm \
         actor_rollout_ref.rollout.mode=async \
         actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP_SIZE}" \
@@ -165,7 +167,7 @@ _run_one_verl_arm() {
         +actor_rollout_ref.rollout.engine_kwargs.vllm.max_model_len=8192 \
         +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_custom_all_reduce=True \
         actor_rollout_ref.rollout.max_num_batched_tokens=8192 \
-        actor_rollout_ref.rollout.gpu_memory_utilization=0.45 \
+        actor_rollout_ref.rollout.gpu_memory_utilization="${VLLM_GPU_MEM_UTIL}" \
         actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
         actor_rollout_ref.rollout.temperature=0.8 \
         actor_rollout_ref.rollout.top_p=0.95 \
