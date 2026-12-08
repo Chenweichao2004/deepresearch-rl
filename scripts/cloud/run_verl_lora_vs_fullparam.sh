@@ -45,6 +45,10 @@ BASE_MODEL="${BASE_MODEL:-/data/models/Qwen3-4B}"
 TRAIN_PARQUET="${TRAIN_PARQUET:-/data/datasets/verl_multiturn/train.parquet}"
 VAL_PARQUET="${VAL_PARQUET:-/data/datasets/verl_multiturn/val.parquet}"
 TOOL_CONFIG="${TOOL_CONFIG:-${REPO_DIR}/configs/verl/deepresearch_tools.yaml}"
+ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-2}"
+AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-2}"
+DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-2}"
+RAY_OBJECT_STORE_BYTES="${RAY_OBJECT_STORE_BYTES:-4294967296}"
 EVAL_WORKERS="${EVAL_WORKERS:-32}"
 EVAL_TEMP="${EVAL_TEMP:-0.6}"
 
@@ -74,10 +78,9 @@ if ! python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1
     done
 fi
 
-# 3. Ensure Ray is started with strict 8GB Plasma cap (critical for 64GB Host RAM safety!)
+# 3. Clean any stale Ray cluster before arm execution (each arm restarts Ray fresh below)
 "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
 sleep 2
-"${RAY_BIN}" start --head --num-gpus=4 --object-store-memory=8589934592
 
 _run_one_verl_arm() {
     local arm_name="$1"     # dryrun_full | verl_lora_r64 | verl_fullparam
@@ -88,6 +91,11 @@ _run_one_verl_arm() {
     local log_file="/data/logs/verl_${arm_name}.log"
     mkdir -p "${ckpt_dir}"
 
+    # Restart Ray cleanly per arm with 4GB Plasma cap to keep Host RAM well below Ray's 95% OOM threshold
+    "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+    sleep 2
+    MALLOC_ARENA_MAX=2 "${RAY_BIN}" start --head --num-gpus=4 --object-store-memory="${RAY_OBJECT_STORE_BYTES}"
+
     local lora_args=()
     if [[ "${lora_rank}" -gt 0 ]]; then
         lora_args=(
@@ -95,10 +103,12 @@ _run_one_verl_arm() {
             "actor_rollout_ref.model.lora_alpha=${LORA_ALPHA}"
             "actor_rollout_ref.model.target_modules=all-linear"
             "actor_rollout_ref.rollout.layered_summon=True"
+            "actor_rollout_ref.rollout.load_format=safetensors"
         )
     else
         lora_args=(
             "actor_rollout_ref.model.lora_rank=0"
+            "actor_rollout_ref.rollout.load_format=dummy"
         )
     fi
 
@@ -111,13 +121,14 @@ _run_one_verl_arm() {
     local t0
     t0=$(date +%s)
 
-    PYTHONPATH="${REPO_DIR}/src" "${PY}" -m verl.trainer.main_ppo \
+    MALLOC_ARENA_MAX=2 PYTHONPATH="${REPO_DIR}/src" "${PY}" -m verl.trainer.main_ppo \
         algorithm.adv_estimator=grpo \
         algorithm.use_kl_in_reward=False \
         data.train_files="${TRAIN_PARQUET}" \
         data.val_files="${VAL_PARQUET}" \
         data.seed="${SEED}" \
         data.train_batch_size="${TRAIN_BATCH_SIZE}" \
+        data.dataloader_num_workers="${DATALOADER_NUM_WORKERS}" \
         data.max_prompt_length="${MAX_PROMPT_LEN}" \
         data.max_response_length="${MAX_RESPONSE_LEN}" \
         data.filter_overlong_prompts=True \
@@ -146,8 +157,7 @@ _run_one_verl_arm() {
         actor_rollout_ref.ref.fsdp_config.param_offload=True \
         actor_rollout_ref.rollout.name=vllm \
         actor_rollout_ref.rollout.mode=async \
-        actor_rollout_ref.rollout.load_format=safetensors \
-        actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
+        actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP_SIZE}" \
         actor_rollout_ref.rollout.max_model_len=8192 \
         +actor_rollout_ref.rollout.engine_kwargs.vllm.max_model_len=8192 \
         actor_rollout_ref.rollout.max_num_batched_tokens=8192 \
@@ -155,6 +165,7 @@ _run_one_verl_arm() {
         actor_rollout_ref.rollout.n="${ROLLOUT_N}" \
         actor_rollout_ref.rollout.temperature=0.8 \
         actor_rollout_ref.rollout.top_p=0.95 \
+        actor_rollout_ref.rollout.agent.num_workers="${AGENT_NUM_WORKERS}" \
         actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
         actor_rollout_ref.rollout.multi_turn.enable=True \
         actor_rollout_ref.rollout.multi_turn.format=hermes \
@@ -186,9 +197,11 @@ _run_one_verl_arm() {
         "${arm_name}" "${lora_rank}" "${lr}" "${steps}" "${SEED}" "${elapsed}" "$(python3 -c "print(${elapsed}/max(1,${steps}))")" \
         >> /data/outputs/verl_ctrl/timing_summary.jsonl
 
-    # Snapshot memory & GPU state right after training
+    # Snapshot memory & GPU state right after training, then stop Ray before model_merger
     free -h
     nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader
+    "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+    sleep 2
 
     # Export FSDP2 checkpoint to standard HF weights for unified run_cloud_eval.py evaluation
     local latest_step_dir="${ckpt_dir}/global_step_${steps}/actor"
