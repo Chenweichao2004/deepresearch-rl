@@ -46,12 +46,13 @@ TRAIN_PARQUET="${TRAIN_PARQUET:-/data/datasets/verl_multiturn/train.parquet}"
 VAL_PARQUET="${VAL_PARQUET:-/data/datasets/verl_multiturn/val.parquet}"
 TOOL_CONFIG="${TOOL_CONFIG:-${REPO_DIR}/configs/verl/deepresearch_tools.yaml}"
 ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
-VLLM_GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.38}"
+VLLM_GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.35}"
 ACTOR_FSDP_SIZE="${ACTOR_FSDP_SIZE:--1}"
 REF_FSDP_SIZE="${REF_FSDP_SIZE:-1}"
 AGENT_NUM_WORKERS="${AGENT_NUM_WORKERS:-2}"
 DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-2}"
 RAY_OBJECT_STORE_BYTES="${RAY_OBJECT_STORE_BYTES:-2147483648}"
+export RAY_memory_monitor_refresh_ms="${RAY_memory_monitor_refresh_ms:-0}"
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
@@ -72,8 +73,8 @@ sleep 2
 # 2. Ensure local BM25 server is healthy on port 8080 (<0.5GB RSS)
 if ! python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)" 2>/dev/null; then
     echo "=== Starting local BM25 retrieval service (port 8080) ==="
-    nohup env PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/start_retrieval_server.py" \
-        --index "${BM25_DB}" --host 127.0.0.1 --port 8080 --cache-mb 128 \
+    nohup env MALLOC_ARENA_MAX=2 PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/start_retrieval_server.py" \
+        --index "${BM25_DB}" --host 127.0.0.1 --port 8080 --cache-mb 32 \
         > /data/logs/bm25_server.log 2>&1 &
     for i in $(seq 1 30); do
         if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)" 2>/dev/null; then
@@ -84,8 +85,9 @@ if ! python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1
     done
 fi
 
-# 3. Clean any stale Ray cluster before arm execution (each arm restarts Ray fresh below)
+# 3. Clean any stale Ray cluster & orphaned vLLM workers before arm execution
 "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+pkill -9 -f "VLLM::" >/dev/null 2>&1 || true
 sleep 2
 
 _run_one_verl_arm() {
@@ -97,8 +99,9 @@ _run_one_verl_arm() {
     local log_file="/data/logs/verl_${arm_name}.log"
     mkdir -p "${ckpt_dir}"
 
-    # Restart Ray cleanly per arm with 4GB Plasma cap to keep Host RAM well below Ray's 95% OOM threshold
+    # Restart Ray cleanly per arm and purge any orphaned vLLM workers
     "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+    pkill -9 -f "VLLM::" >/dev/null 2>&1 || true
     sleep 2
     MALLOC_ARENA_MAX=2 "${RAY_BIN}" start --head --num-gpus=4 --object-store-memory="${RAY_OBJECT_STORE_BYTES}"
 
@@ -110,11 +113,13 @@ _run_one_verl_arm() {
             "actor_rollout_ref.model.target_modules=all-linear"
             "actor_rollout_ref.rollout.layered_summon=True"
             "actor_rollout_ref.rollout.load_format=safetensors"
+            "actor_rollout_ref.rollout.free_cache_engine=False"
         )
     else
         lora_args=(
             "actor_rollout_ref.model.lora_rank=0"
             "actor_rollout_ref.rollout.load_format=dummy"
+            "actor_rollout_ref.rollout.free_cache_engine=True"
         )
     fi
 
@@ -210,10 +215,11 @@ _run_one_verl_arm() {
         "${arm_name}" "${lora_rank}" "${lr}" "${steps}" "${SEED}" "${elapsed}" "$(python3 -c "print(${elapsed}/max(1,${steps}))")" \
         >> /data/outputs/verl_ctrl/timing_summary.jsonl
 
-    # Snapshot memory & GPU state right after training, then stop Ray before model_merger
+    # Snapshot memory & GPU state right after training, then stop Ray & purge vLLM before model_merger
     free -h
     nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader
     "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+    pkill -9 -f "VLLM::" >/dev/null 2>&1 || true
     sleep 2
 
     # Export FSDP2 checkpoint to standard HF weights for unified run_cloud_eval.py evaluation
