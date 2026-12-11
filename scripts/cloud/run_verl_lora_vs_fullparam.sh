@@ -56,6 +56,7 @@ export RAY_memory_monitor_refresh_ms="${RAY_memory_monitor_refresh_ms:-0}"
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 EVAL_WORKERS="${EVAL_WORKERS:-32}"
 EVAL_TEMP="${EVAL_TEMP:-0.6}"
 
@@ -153,11 +154,11 @@ _run_one_verl_arm() {
         actor_rollout_ref.actor.optim.lr="${lr}" \
         actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
         actor_rollout_ref.actor.use_dynamic_bsz=True \
-        actor_rollout_ref.actor.ppo_max_token_len_per_gpu=12288 \
+        actor_rollout_ref.actor.ppo_max_token_len_per_gpu=6144 \
         actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True \
-        actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=12288 \
+        actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=8192 \
         actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True \
-        actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=12288 \
+        actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=8192 \
         actor_rollout_ref.actor.clip_ratio_low=0.2 \
         actor_rollout_ref.actor.clip_ratio_high=0.28 \
         actor_rollout_ref.actor.use_kl_loss=True \
