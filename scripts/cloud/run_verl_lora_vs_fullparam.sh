@@ -189,6 +189,7 @@ _run_one_verl_arm() {
         actor_rollout_ref.rollout.multi_turn.format=hermes \
         actor_rollout_ref.rollout.multi_turn.max_assistant_turns="${MAX_ASSISTANT_TURNS}" \
         actor_rollout_ref.rollout.multi_turn.max_user_turns="${MAX_ASSISTANT_TURNS}" \
+        actor_rollout_ref.rollout.multi_turn.max_tool_response_length=2500 \
         actor_rollout_ref.rollout.multi_turn.tool_config_path="${TOOL_CONFIG}" \
         custom_reward_function.path="${REPO_DIR}/src/deepresearch_rl/verl_ext/reward_manager.py" \
         custom_reward_function.name=compute_score_with_metrics \
