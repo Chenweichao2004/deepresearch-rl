@@ -8,6 +8,7 @@ REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 ENV_DIR="${ENV_DIR:-/data/conda_envs/verl}"
 PY="${ENV_DIR}/bin/python"
 BASE_MODEL="${BASE_MODEL:-/data/models/Qwen3-4B}"
+LORA_ALPHA="${LORA_ALPHA:-128}"
 ADAPTER_DIR="${ADAPTER_DIR:-/data/checkpoints/verl_ctrl/verl_lora_r64/hf_final/lora_adapter}"
 MERGED_DIR="${MERGED_DIR:-/data/checkpoints/verl_ctrl/verl_lora_r64/hf_merged}"
 EVAL_DIR="${EVAL_DIR:-/data/outputs/verl_ctrl/eval_verl_lora_r64_merged_t8_T0p6}"
@@ -36,22 +37,33 @@ if [[ ! -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
     exit 1
 fi
 
-echo "=== [1/4] Merging LoRA adapter -> ${MERGED_DIR} ==="
+echo "=== [1/4] Merging LoRA adapter (lora_alpha=${LORA_ALPHA}) -> ${MERGED_DIR} ==="
 rm -rf "${MERGED_DIR}"
-"${PY}" - "${BASE_MODEL}" "${ADAPTER_DIR}" "${MERGED_DIR}" << 'PYEOF'
+"${PY}" - "${BASE_MODEL}" "${ADAPTER_DIR}" "${MERGED_DIR}" "${LORA_ALPHA}" << 'PYEOF'
+import json
 import sys
+from pathlib import Path
 import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-base_dir, adapter_dir, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+base_dir, adapter_dir, out_dir, target_alpha = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+# Fix upstream veRL v0.7.0 model_merger bug where adapter_config.json is saved with lora_alpha=0
+cfg_path = Path(adapter_dir) / "adapter_config.json"
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+if not cfg.get("lora_alpha"):
+    print(f"⚠️ Patching upstream veRL model_merger bug: adapter_config.json lora_alpha {cfg.get('lora_alpha')} -> {target_alpha}", flush=True)
+    cfg["lora_alpha"] = target_alpha
+    cfg_path.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+
 tok = AutoTokenizer.from_pretrained(base_dir)
-base = AutoModelForCausalLM.from_pretrained(base_dir, torch_dtype=torch.bfloat16, device_map="cpu")
+base = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.bfloat16, device_map="cpu")
 ref_w = base.model.layers[0].self_attn.q_proj.weight.detach().clone()
 merged = PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()
 diff = (merged.model.layers[0].self_attn.q_proj.weight.detach() - ref_w).float().abs().max().item()
-print(f"✅ Verified merged LoRA q_proj max_abs_diff = {diff:.6f}", flush=True)
-assert diff > 0.0, "Merge failed: zero weight delta!"
+print(f"✅ Verified merged LoRA q_proj max_abs_diff = {diff:.6f} (r={cfg['r']}, alpha={cfg['lora_alpha']})", flush=True)
+assert diff > 1e-5, f"Merge failed: weight delta too small ({diff})!"
 merged.save_pretrained(out_dir, safe_serialization=True)
 tok.save_pretrained(out_dir)
 print(f"✅ Saved merged LoRA HF checkpoint -> {out_dir}", flush=True)
