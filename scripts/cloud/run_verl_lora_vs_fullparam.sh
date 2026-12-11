@@ -232,6 +232,34 @@ _run_one_verl_arm() {
             --backend fsdp \
             --local_dir "${latest_step_dir}" \
             --target_dir "${hf_export_dir}"
+        # veRL v0.7.0 model_merger writes unmerged base weights + separate lora_adapter/;
+        # explicitly merge LoRA weights into hf_final so vllm serve evaluates the trained policy!
+        if [[ -f "${hf_export_dir}/lora_adapter/adapter_model.safetensors" ]]; then
+            local tmp_merged="${ckpt_dir}/hf_final_merged_tmp"
+            rm -rf "${tmp_merged}"
+            echo "=== Detected unmerged lora_adapter/; running PEFT merge_and_unload() -> ${hf_export_dir} ==="
+            "${PY}" - "${BASE_MODEL}" "${hf_export_dir}/lora_adapter" "${tmp_merged}" << 'PYEOF'
+import sys
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base_dir, adapter_dir, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+tok = AutoTokenizer.from_pretrained(base_dir)
+base = AutoModelForCausalLM.from_pretrained(base_dir, torch_dtype=torch.bfloat16, device_map="cpu")
+ref_w = base.model.layers[0].self_attn.q_proj.weight.detach().clone()
+merged = PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()
+diff = (merged.model.layers[0].self_attn.q_proj.weight.detach() - ref_w).float().abs().max().item()
+print(f"Verified merged LoRA q_proj max_abs_diff = {diff:.6f}")
+assert diff > 0.0, "LoRA merge produced zero weight delta!"
+merged.save_pretrained(out_dir, safe_serialization=True)
+tok.save_pretrained(out_dir)
+PYEOF
+            mv "${hf_export_dir}/lora_adapter" "${ckpt_dir}/lora_adapter_backup"
+            rm -rf "${hf_export_dir}"
+            mv "${tmp_merged}" "${hf_export_dir}"
+            mv "${ckpt_dir}/lora_adapter_backup" "${hf_export_dir}/lora_adapter"
+        fi
         echo "✅ Exported HF checkpoint at ${hf_export_dir}"
     else
         echo "[WARN] Expected checkpoint dir ${latest_step_dir} not found; check ${ckpt_dir}"
