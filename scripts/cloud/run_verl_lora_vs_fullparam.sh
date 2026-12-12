@@ -96,7 +96,8 @@ _run_one_verl_arm() {
     local lr="$3"
     local steps="$4"
     local ckpt_dir="/data/checkpoints/verl_ctrl/${arm_name}"
-    local log_file="/data/logs/verl_${arm_name}.log"
+    local log_file="/data/logs/verl_${arm_name}_s${steps}.log"
+    local save_freq="${SAVE_FREQ:-${steps}}"
     mkdir -p "${ckpt_dir}"
 
     # Restart Ray cleanly per arm and purge any orphaned vLLM workers
@@ -199,7 +200,7 @@ _run_one_verl_arm() {
         trainer.experiment_name="${arm_name}" \
         trainer.n_gpus_per_node=4 \
         trainer.nnodes=1 \
-        trainer.save_freq="${steps}" \
+        trainer.save_freq="${save_freq}" \
         trainer.test_freq=-1 \
         trainer.val_before_train=False \
         trainer.total_training_steps="${steps}" \
@@ -225,8 +226,9 @@ _run_one_verl_arm() {
 
     # Export FSDP2 checkpoint to standard HF weights for unified run_cloud_eval.py evaluation
     local latest_step_dir="${ckpt_dir}/global_step_${steps}/actor"
-    local hf_export_dir="${ckpt_dir}/hf_final"
+    local hf_export_dir="${ckpt_dir}/hf_final_s${steps}"
     if [[ -d "${latest_step_dir}" ]]; then
+        rm -rf "${hf_export_dir}"
         echo "=== Merging veRL FSDP2 checkpoint -> ${hf_export_dir} ==="
         "${PY}" -m verl.model_merger merge \
             --backend fsdp \
@@ -278,13 +280,14 @@ PYEOF
 _eval_exported_arm() {
     local arm_name="$1"
     local arm_steps="$2"
-    local hf_dir="/data/checkpoints/verl_ctrl/${arm_name}/hf_final"
-    local eval_dir="/data/outputs/verl_ctrl/eval_${arm_name}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}"
+    local hf_dir="/data/checkpoints/verl_ctrl/${arm_name}/hf_final_s${arm_steps}"
+    local eval_dir="/data/outputs/verl_ctrl/eval_${arm_name}_s${arm_steps}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}"
     if [[ ! -d "${hf_dir}" ]]; then
         echo "❌ Missing exported HF dir ${hf_dir}; skipping eval for ${arm_name}" >&2
         return 1
     fi
     "${RAY_BIN}" stop --force >/dev/null 2>&1 || true
+    pkill -9 -f "VLLM::" >/dev/null 2>&1 || true
     pkill -f "vllm serve.*--port 8000" || true
     sleep 2
     nohup env CUDA_VISIBLE_DEVICES=0 "${ENV_DIR}/bin/vllm" serve "${hf_dir}" \
@@ -293,14 +296,21 @@ _eval_exported_arm() {
         --gpu-memory-utilization 0.85 \
         --enable-prefix-caching \
         --disable-log-requests \
-        > "/data/logs/vllm_eval_${arm_name}.log" 2>&1 &
+        > "/data/logs/vllm_eval_${arm_name}_s${arm_steps}.log" 2>&1 &
 
+    local ready=0
     for i in $(seq 1 90); do
         if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=2)" 2>/dev/null; then
+            ready=1
             break
         fi
         sleep 2
     done
+    if [[ "${ready}" != "1" ]]; then
+        echo "❌ vLLM failed to start for ${arm_name} (s${arm_steps})" >&2
+        tail -n 30 "/data/logs/vllm_eval_${arm_name}_s${arm_steps}.log" >&2
+        return 1
+    fi
 
     PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/run_cloud_eval.py" \
         --val-jsonl /data/datasets/processed/val_all_4benchmarks.jsonl \
@@ -335,13 +345,27 @@ case "${MODE}" in
         _run_one_verl_arm "verl_fullparam" 0 "${FULL_LR}" "${FULL_STEPS}"
         _eval_exported_arm "verl_lora_r${LORA_RANK}" "${LORA_STEPS}"
         _eval_exported_arm "verl_fullparam" "${FULL_STEPS}"
-        echo "=== Generating Same-Backend veRL LoRA vs Full-Param Report ==="
+        pkill -f "vllm serve.*--port 8000" || true
+        LORA_EVAL_DIR="/data/outputs/verl_ctrl/eval_verl_lora_r${LORA_RANK}_s${LORA_STEPS}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}"
+        FULL_EVAL_DIR="/data/outputs/verl_ctrl/eval_verl_fullparam_s${FULL_STEPS}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}"
+        REPORT_MD="/data/outputs/verl_ctrl/verl_lora_vs_full_report_s${FULL_STEPS}.md"
+        echo "=== Generating Same-Backend veRL LoRA vs Full-Param Report (${LORA_STEPS}s / ${FULL_STEPS}s) ==="
         PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/analyze_results.py" \
             --eval "Qwen3-4B (Initial, t=8, T=0.6)=/data/outputs/eval_qwen3_4b_initial_t8_T0p6" \
-            --eval "veRL FSDP2 LoRA r=${LORA_RANK} (${LORA_STEPS}s)=/data/outputs/verl_ctrl/eval_verl_lora_r${LORA_RANK}_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
-            --eval "veRL FSDP2 Full-Param (${FULL_STEPS}s)=/data/outputs/verl_ctrl/eval_verl_fullparam_t${MAX_ASSISTANT_TURNS}_T${EVAL_TEMP//./p}" \
-            --output /data/outputs/verl_ctrl/verl_lora_vs_full_report.md
-        cat /data/outputs/verl_ctrl/verl_lora_vs_full_report.md
+            --eval "veRL FSDP2 LoRA r=${LORA_RANK} (${LORA_STEPS}s)=${LORA_EVAL_DIR}" \
+            --eval "veRL FSDP2 Full-Param (${FULL_STEPS}s)=${FULL_EVAL_DIR}" \
+            --output "${REPORT_MD}"
+        PYTHONPATH="${REPO_DIR}/src" python3 "${REPO_DIR}/scripts/eval_holdout_and_paired.py" \
+            --val-jsonl /data/datasets/processed/val_all_4benchmarks.jsonl \
+            --base-dir "${LORA_EVAL_DIR}" \
+            --cand-dir "${FULL_EVAL_DIR}" \
+            --base-label "veRL FSDP2 LoRA r=${LORA_RANK} (${LORA_STEPS}s)" \
+            --cand-label "veRL FSDP2 Full-Param (${FULL_STEPS}s)" \
+            --minival-per-ds 50 --sample-errors 40 \
+            --output-dir "/data/outputs/verl_ctrl/paired_lora_vs_full_s${FULL_STEPS}"
+        cat "${REPORT_MD}"
+        echo "=== Paired Holdout Stats (LoRA vs Full-Param, s${FULL_STEPS}) ==="
+        cat "/data/outputs/verl_ctrl/paired_lora_vs_full_s${FULL_STEPS}/holdout_paired_report.md"
         ;;
     *)
         echo "Unknown MODE=${MODE} (expected: dryrun | lora | full | both)" >&2
